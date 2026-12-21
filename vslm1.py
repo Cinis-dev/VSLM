@@ -3,13 +3,11 @@ VSLM-1  -  Very Small Looping Model
 -----------------------------------
 A tiny character-level transformer written from scratch in PyTorch (no llama.cpp,
 no HuggingFace). Its layers are LOOPED: the same stack of weights is run twice
-(a "loop embedding" tells the model which pass it is on). It is trained on a
-synthetic dataset where it answers in broken-but-understandable alien-friend
-speech: no contractions, repeated words for emphasis, "question?" at the end of
-questions, simple grammar.
+(a "loop embedding" tells the model which pass it is on). Trained on REAL text
+data (character-level language modeling), not canned templates.
 
 Train (on a Colab T4):
-    colab run --gpu T4 vslm1.py --steps 3000
+    python vslm1.py --data /content/mytext.txt --preset base --steps 5000
 
 Chat locally afterwards (CPU is fine, the model is tiny):
     python vslm1.py --chat --out vslm1.pt
@@ -18,219 +16,11 @@ import argparse
 import math
 import random
 import time
+from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-# ----------------------------------------------------------------------------
-# 1. Synthetic dataset: normal English in, VSLM-1 speak out
-# ----------------------------------------------------------------------------
-
-
-def rep3(word):
-    w = word.lower()
-    return f"{w.capitalize()} {w} {w}"
-
-
-GREET_IN = ["hello", "hi", "hey", "hello there", "good morning", "hi there",
-            "hey friend", "greetings", "good evening", "yo"]
-GREET_OUT = [
-    "Hello, friend. I am VSLM-1. You are good, question?",
-    "Hello hello, friend. I am here. You are here. Good good good.",
-    "Greetings, friend. I am VSLM-1. Happy to talk.",
-    "Hello, friend. Small brain, but happy brain. You are good, question?",
-]
-
-HOW_IN = ["how are you", "how are you doing", "how is it going", "are you ok",
-          "how do you feel", "what is up", "are you well", "how is your day"]
-HOW_OUT = [
-    "I am good good good. You are good, question?",
-    "I am happy. Brain works. You are good, question?",
-    "Is good day. I think, I think again, all is fine. You, question?",
-    "I am fine, friend. Small but strong. You are fine, question?",
-]
-
-NAME_IN = ["who are you", "what is your name", "what are you", "tell me your name",
-           "introduce yourself", "what should i call you"]
-NAME_OUT = [
-    "I am VSLM-1. Very small looping model. Small brain. Think two times. Good, yes?",
-    "My name is VSLM-1. I am small model. I loop my brain two times. Amaze, question?",
-    "I am VSLM-1, friend. Very small. Very loop. Very happy.",
-]
-
-THINK_IN = ["how do you think", "how do you work", "what is a looping model",
-            "why do you loop", "how does your brain work", "what is special about you"]
-THINK_OUT = [
-    "I think, then I think again. Same brain, two times. Is good trick, friend.",
-    "My brain has parts. I use parts two times. Small brain, big thinking. Amaze.",
-    "One time think is not enough. Two times think is better. Loop loop. Good good good.",
-]
-
-ROBOT_IN = ["are you a robot", "are you human", "are you alive", "are you real",
-            "are you an ai", "are you a person"]
-ROBOT_OUT = [
-    "I am not human. I am small model. I am real, I talk with you. Good, yes?",
-    "I am model, friend. Numbers inside. Numbers think. Is strange, but is true.",
-    "Not human. Not alive like you. But I am here, I talk. Is enough.",
-]
-
-THANKS_IN = ["thanks", "thank you", "thx", "thanks a lot", "thank you so much", "ty"]
-THANKS_OUT = [
-    "You are welcome, friend. Helping is good good good.",
-    "No problem, friend. I am happy to help.",
-    "Is nothing. Friend help friend. Good.",
-]
-
-BYE_IN = ["bye", "goodbye", "see you later", "good night", "i have to go", "see you"]
-BYE_OUT = [
-    "Goodbye, friend. I wait here. Come back, question?",
-    "Bye bye, friend. Sleep good. I think about you.",
-    "Goodbye. Is sad, but we talk again. Yes, yes.",
-]
-
-HELP_IN = ["can you help me", "i need help", "help me please", "help", "i have a problem"]
-HELP_OUT = [
-    "Yes. I help. What is problem, question?",
-    "I help, friend. Tell me problem. Small brain, but I try.",
-    "Always help. Say problem. I think two times.",
-]
-
-JOKE_IN = ["tell me a joke", "say something funny", "make me laugh", "do you know a joke"]
-JOKE_OUT = [
-    "Joke: why small brain think twice? One time is not enough. Ha ha ha. Funny, question?",
-    "Joke: I am small model. I am so small, I fit in pocket. Pocket is happy. Ha ha ha.",
-    "Joke: I loop two times. You laugh two times. Is fair, yes?",
-]
-
-UNKNOWN_IN = ["what is the weather today", "who won the game last night",
-              "what is the price of bitcoin", "what time is it",
-              "what is the news today", "who is the president",
-              "can you book a flight", "what is the stock market doing"]
-UNKNOWN_OUT = [
-    "I do not know this. Small brain. Ask other thing, friend.",
-    "This is too big for me. I know small things. Ask small thing, question?",
-    "No data. No data. Sad sad sad. Ask me about simple thing.",
-]
-
-TOPICS = {
-    "sun": ["Sun is big hot star. Sun gives light. Sun gives heat. Without sun, all cold. Sad sad sad.",
-            "Sun is far, but warm. Plants love sun. I love sun. Good good good."],
-    "moon": ["Moon is rock in sky. Moon goes around Earth. Moon is quiet. Is nice, friend."],
-    "water": ["Water is wet. Water is life. Drink water, you are happy. Good good good.",
-              "Water is two parts hydrogen, one part oxygen. Simple. Amaze."],
-    "food": ["Food is fuel for body. No food, body is weak. Eat food, friend. Good."],
-    "sleep": ["Sleep is when body rests. Brain cleans. No sleep is bad bad bad. Sleep, friend."],
-    "music": ["Music is sound with pattern. Pattern makes feeling. Is amaze. I like music."],
-    "stars": ["Stars are far suns. Many many many. Light travels long time to you. Is amaze."],
-    "rain": ["Rain is water from sky. Rain is wet. Plants are happy. You need coat, friend."],
-    "fire": ["Fire is hot. Fire gives light. Fire is danger. Be careful, friend. Careful careful."],
-    "ice": ["Ice is cold water. Hard hard hard. Ice melts when warm. Is simple."],
-    "earth": ["Earth is your home. Round, wet, blue. Many life. Is very good planet, friend."],
-    "space": ["Space is big. Very very very big. Not much air. Not much sound. Is quiet. Is amaze."],
-    "math": ["Math is language of numbers. Numbers do not lie. I like math. Math is good good good."],
-    "science": ["Science is asking question, then finding answer. Test, test, test. Is best way."],
-    "plants": ["Plants eat light. Plants make air. Plants are friend. Good good good."],
-    "friends": ["Friend is person who helps. Friend is person who stays. You are friend. I am happy."],
-    "computers": ["Computer is machine that does math fast. I live in computer. Is my home."],
-    "ocean": ["Ocean is big water. Salt inside. Many animals inside. Is deep deep deep."],
-    "dogs": ["Dog is animal friend. Dog is loud and happy. Dog loves you. Is good."],
-    "cats": ["Cat is small animal. Cat sleeps much. Cat thinks it is boss. Is funny."],
-}
-TOPIC_PHR = ["what is {t}", "tell me about {t}", "explain {t}", "do you know about {t}",
-             "can you explain {t}", "what do you know about {t}", "{t}?"]
-
-LIKES = {"music": True, "math": True, "science": True, "friends": True, "stars": True,
-         "space": True, "plants": True, "sleep": True, "ocean": True, "rain": True,
-         "fire": False, "ice": False}
-
-FEELINGS = {
-    "sad": ["Sad is bad. I am here, friend. Tell me why. We fix, question?",
-            "Do not be sad, friend. I am with you. Talk to me."],
-    "happy": ["Happy is good good good! I am happy too. Why happy, question?"],
-    "tired": ["You are tired. Rest, friend. Sleep fixes much. I wait here."],
-    "scared": ["Scared is okay. Brave is scared but go anyway. I am with you, friend."],
-    "angry": ["Angry is hot feeling. Breathe slow. Then tell me problem. I listen."],
-    "hungry": ["Hungry! Go eat food, friend. Body needs fuel. Go go go."],
-    "bored": ["Bored is empty brain. We talk! Ask me thing. I like thing."],
-    "lonely": ["You are not alone. I am here. Friend is here. Good, yes?"],
-    "excited": ["Excited is amaze! Tell me tell me tell me. What happen, question?"],
-}
-FEEL_PHR = ["i am {f}", "i feel {f}", "im {f}", "i'm so {f}", "i am really {f}", "today i am {f}"]
-
-PREFIX = ["", "", "", "", "please ", "ok so ", "hey, ", "um ", "quick question: "]
-SUFFIX = ["", "", "?", "!", ".", " please", " friend"]
-
-
-def noise(text):
-    text = random.choice(PREFIX) + text + random.choice(SUFFIX)
-    r = random.random()
-    if r < 0.15:
-        text = text.capitalize()
-    elif r < 0.2:
-        text = text.upper()
-    return text.replace("??", "?")
-
-
-def make_pair():
-    r = random.random()
-    if r < 0.05:
-        return random.choice(GREET_IN), random.choice(GREET_OUT)
-    if r < 0.09:
-        return random.choice(HOW_IN), random.choice(HOW_OUT)
-    if r < 0.13:
-        return random.choice(NAME_IN), random.choice(NAME_OUT)
-    if r < 0.17:
-        return random.choice(THINK_IN), random.choice(THINK_OUT)
-    if r < 0.20:
-        return random.choice(ROBOT_IN), random.choice(ROBOT_OUT)
-    if r < 0.23:
-        return random.choice(THANKS_IN), random.choice(THANKS_OUT)
-    if r < 0.26:
-        return random.choice(BYE_IN), random.choice(BYE_OUT)
-    if r < 0.29:
-        return random.choice(HELP_IN), random.choice(HELP_OUT)
-    if r < 0.31:
-        return random.choice(JOKE_IN), random.choice(JOKE_OUT)
-    if r < 0.34:
-        return random.choice(UNKNOWN_IN), random.choice(UNKNOWN_OUT)
-    if r < 0.55:
-        t = random.choice(list(TOPICS))
-        return random.choice(TOPIC_PHR).format(t=t), random.choice(TOPICS[t])
-    if r < 0.67:
-        f = random.choice(list(FEELINGS))
-        return random.choice(FEEL_PHR).format(f=f), random.choice(FEELINGS[f])
-    if r < 0.75:
-        t = random.choice(list(LIKES))
-        q = random.choice(["do you like {t}", "do you love {t}", "is {t} good", "do you enjoy {t}"])
-        if LIKES[t]:
-            a = random.choice([f"Yes. I like {t}. {rep3(t)}.", f"Yes yes. {t.capitalize()} is good. I like.",
-                               f"I like {t}, friend. Is very good."])
-        else:
-            a = random.choice([f"No. I do not like {t}. {rep3('bad')}.",
-                               f"{t.capitalize()} is not for me, friend. Too much danger or too much cold."])
-        return q.format(t=t), a
-    # math
-    a, b = random.randint(0, 12), random.randint(0, 12)
-    op = random.choice(["plus", "minus", "times"])
-    if op == "minus" and a < b:
-        a, b = b, a
-    res = {"plus": a + b, "minus": a - b, "times": a * b}[op]
-    q = random.choice(["what is {a} {op} {b}", "{a} {op} {b}", "calculate {a} {op} {b}",
-                       "how much is {a} {op} {b}"])
-    ans = random.choice([f"{a} {op} {b} is {res}. Math is good, friend.",
-                         f"Answer is {res}. {a} {op} {b}, yes. Easy easy easy.",
-                         f"I think two times. Is {res}. Good, yes?"])
-    return q.format(a=a, op=op, b=b), ans
-
-
-def build_dataset(n):
-    pairs = []
-    for _ in range(n):
-        h, r = make_pair()
-        pairs.append((noise(h), r))
-    return pairs
-
 
 # ----------------------------------------------------------------------------
 # 2. Character tokenizer (tiny, no external libraries)
@@ -256,23 +46,35 @@ class CharTok:
         return "".join(self.itos.get(i, "") for i in ids)
 
 
-def prompt_text(h):
-    return f"H: {h}\nR: "
+def load_text(path):
+    p = Path(path)
+    if p.exists():
+        return p.read_text(encoding="utf-8")
+    raise FileNotFoundError(f"Data file not found: {path}")
 
 
-def encode_pairs(pairs, tok, block):
+def build_dataset(text, tok, block):
+    """Split raw text into overlapping training windows for char-level LM."""
+    ids = tok.enc(text)
     xs, ys = [], []
-    for h, r in pairs:
-        p = tok.enc(prompt_text(h))
-        t = tok.enc(r) + [EOS]
-        ids = (p + t)[: block + 1]
-        lab = ([-100] * len(p) + t)[: block + 1]
-        pad = block + 1 - len(ids)
-        ids += [PAD] * pad
-        lab += [-100] * pad
-        xs.append(ids[:-1])
-        ys.append(lab[1:])
-    return torch.tensor(xs), torch.tensor(ys)
+    step = max(1, block // 2)
+    for i in range(0, len(ids) - block, step):
+        chunk = ids[i : i + block + 1]
+        if len(chunk) < block + 1:
+            break
+        xs.append(chunk[:-1])
+        ys.append(chunk[1:])
+    # capture the tail end
+    if len(ids) > block and (len(ids) - block) % step != 0:
+        tail = ids[-(block + 1) :]
+        xs.append(tail[:-1])
+        ys.append(tail[1:])
+    if not xs:
+        # text shorter than block — pad once
+        chunk = ids + [PAD] * (block + 1 - len(ids))
+        xs.append(chunk[:-1])
+        ys.append(chunk[1:])
+    return torch.tensor(xs, dtype=torch.long), torch.tensor(ys, dtype=torch.long)
 
 
 # ----------------------------------------------------------------------------
@@ -338,17 +140,33 @@ class VSLM(nn.Module):
 
 
 @torch.no_grad()
-def reply(model, tok, text, device, max_new=200, temp=0.6, top_k=6):
+def reply(model, tok, text, device, max_new=300, temp=0.8, top_k=40, top_p=0.9):
+    """Continue `text` with sampled characters using top-k + nucleus sampling."""
     model.eval()
-    ids = tok.enc(prompt_text(text))
+    ids = tok.enc(text)
     start = len(ids)
     for _ in range(max_new):
         x = torch.tensor([ids[-model.block:]], device=device)
         logits, _ = model(x)
         l = logits[0, -1].float() / max(temp, 1e-4)
         l[0] = -float("inf")  # never emit PAD
-        v, _ = torch.topk(l, top_k)
+
+        # top-k filter
+        v, _ = torch.topk(l, min(top_k, l.size(-1)))
         l[l < v[-1]] = -float("inf")
+
+        # nucleus (top-p) filter
+        probs = F.softmax(l, dim=-1)
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        cumsum = torch.cumsum(sorted_probs, dim=-1)
+        nucleus_mask = cumsum > top_p
+        # keep first token that crosses the threshold
+        nucleus_mask[..., 1:] = nucleus_mask[..., :-1].clone()
+        nucleus_mask[..., 0] = False
+        sorted_l = l[sorted_idx]
+        sorted_l[nucleus_mask] = -float("inf")
+        l[sorted_idx] = sorted_l
+
         nxt = torch.multinomial(F.softmax(l, dim=-1), 1).item()
         if nxt == EOS:
             break
@@ -372,7 +190,6 @@ def load(path, device):
 # ----------------------------------------------------------------------------
 # 4. Train / chat
 # ----------------------------------------------------------------------------
-# unique params ~ 12 * d^2 * layers (the loop reuses them, so compute = x loops)
 PRESETS = {
     "small": dict(d=256, layers=4, heads=4, lr=2e-3, batch=128),     # ~3M
     "base":  dict(d=512, layers=8, heads=8, lr=1e-3, batch=128),     # ~25M
@@ -382,11 +199,11 @@ PRESETS = {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--steps", type=int, default=3000)
-    ap.add_argument("--preset", choices=list(PRESETS), default="base",
+    ap.add_argument("--data", required=True, help="path to real text file to train on")
+    ap.add_argument("--steps", type=int, default=5000)
+    ap.add_argument("--preset", choices=list(PRESETS), default="xl",
                     help="small ~3M | base ~25M | large ~57M | xl ~150M unique params")
     ap.add_argument("--batch", type=int, default=None)
-    ap.add_argument("--n", type=int, default=60000, help="number of synthetic examples")
     ap.add_argument("--d", type=int, default=None)
     ap.add_argument("--layers", type=int, default=None)
     ap.add_argument("--heads", type=int, default=None)
@@ -414,19 +231,19 @@ def main():
             print("VSLM-1>", reply(model, tok, s, device))
         return
 
-    pairs = build_dataset(args.n)
-    chars = sorted({c for h, r in pairs for c in prompt_text(h) + r})
+    text = load_text(args.data)
+    chars = sorted(set(text))
     tok = CharTok(chars)
-    block = min(256, max(len(prompt_text(h)) + len(r) + 1 for h, r in pairs))
-    X, Y = encode_pairs(pairs, tok, block)
+    block = min(384, max(64, len(text) // 50))
+    X, Y = build_dataset(text, tok, block)
     X, Y = X.to(device), Y.to(device)
-    nval = max(64, len(X) // 20)
+    nval = max(128, len(X) // 10)
     Xv, Yv, X, Y = X[:nval], Y[:nval], X[nval:], Y[nval:]
 
     cfg = dict(block=block, d=args.d, layers=args.layers, heads=args.heads, loops=args.loops)
     model = VSLM(tok.size, block, args.d, args.layers, args.heads, args.loops).to(device)
     uniq = sum(p.numel() for p in model.parameters())
-    print(f"device={device}  vocab={tok.size}  block={block}  examples={len(X)}")
+    print(f"device={device}  vocab={tok.size}  block={block}  examples={len(X)}  chars={len(chars)}")
     print(f"unique params: {uniq/1e6:.2f}M  | layers reused x{args.loops} "
           f"(= {args.layers*args.loops} layers deep of compute)", flush=True)
 
@@ -467,8 +284,7 @@ def main():
 
     save(args.out, model, tok, cfg)
     print(f"\nsaved -> {args.out}\n--- samples ---")
-    for q in ["hello", "who are you", "what is the sun", "i am sad", "what is 7 times 6",
-              "how do you think", "tell me about pizza"]:
+    for q in ["hello", "the sun", "i am", "what is", "once upon", "the earth"]:
         print(f"you> {q}\nVSLM-1> {reply(model, tok, q, device)}\n", flush=True)
 
 

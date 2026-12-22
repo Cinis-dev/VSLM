@@ -4,14 +4,17 @@ VSLM-1 engine  -  ~250M unique params, LOOPED (layers reused twice), streaming w
 Stages:
   prep   : streams a web-text dataset (default FineWeb-Edu sample-10BT), trains a 32k BPE tokenizer,
            tokenizes into uint16 shards (shard_0000.npy, ...). Runs IN THE BACKGROUND next to train.
-           Consumed shards are deleted by train, so the local disk stays small.
+           The first shard is small (--first_shard_tokens) so training starts quickly; consumed shards
+           are deleted by train, so the local disk stays small.
   train  : pretrains the looped transformer, single pass over the shards. Saves a resumable
            .checkpoint (model + optimizer + data position + tokenizer). Target length is either
            --steps N (total optimizer steps, resumable; raise N later to train further) or
            --total_tokens (steps derived from the token budget). LR = warmup, constant, then linear
            decay over the last 15% of the target steps. --sampleevery N --sampleprompt "..." prints a
-           sample every N steps to show how training is going (plain text continuation in pretraining,
-           chat answer during SFT).
+           sample right after step 1 and then every N steps to show how training is going (plain text
+           continuation in pretraining, chat answer during SFT). On CUDA it can use a larger
+           micro-batch automatically (same tokens/step), falls back on out-of-memory, and --compile
+           enables torch.compile when it works.
   sft    : fine-tunes on real Q&A whose answers are rewritten into VSLM-1 speech (rockyfy) + persona pairs.
   auto   : ONE command for Colab: prep in background + train/resume + sft + write .model; everything
            that must survive lives in --persist (Google Drive). Safe to run again and again: it resumes.
@@ -40,6 +43,7 @@ import math
 import os
 import random
 import signal
+import sys
 import time
 import traceback
 
@@ -87,6 +91,24 @@ def total_steps_of(args, block):
     if getattr(args, "steps", 0) and args.steps > 0:
         return int(args.steps)
     return max(1, int(args.total_tokens // (args.micro * args.accum * block)))
+
+
+def is_sample_step(step, total_steps, sample_every):
+    """True when a training sample should be printed: right after step 1, every sample_every steps, and at the end."""
+    return sample_every > 0 and (step == 1 or step % sample_every == 0 or step == total_steps)
+
+
+def next_sample_step(step, total_steps, sample_every):
+    """Smallest step > step at which a training sample will be printed (None if no more samples)."""
+    if sample_every <= 0 or step >= total_steps:
+        return None
+    cands = [total_steps]
+    if step < 1:
+        cands.append(1)
+    nxt = (step // sample_every + 1) * sample_every
+    if nxt > step:
+        cands.append(nxt)
+    return min(cands)
 
 
 def amp_setup(device):
@@ -183,7 +205,7 @@ def load_model_file(path, device):
 # ----------------------------------------------------------------------------
 # PREP: stream -> tokenizer -> shards
 # ----------------------------------------------------------------------------
-def doc_batches(ds, n=1000):
+def doc_batches(ds, n=256):
     buf = []
     for r in ds:
         buf.append(r["text"])
@@ -225,10 +247,11 @@ def _stage_prep(args):
             if i >= args.tok_docs:
                 break
             texts.append(r["text"])
-            if i and i % 5000 == 0:
+            if i and i % 2000 == 0:
                 print(f"tokenizer data: {i}/{args.tok_docs} docs", flush=True)
-        chat = load_chat_pairs()[:20000]
-        texts += [q + " " + a for q, a in chat]
+        for _ in range(5000):              # persona / chat style text (no extra dataset download needed)
+            h, r = make_pair()
+            texts.append(noise(h) + " " + r)
         tok = Tokenizer(models.BPE())
         tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
         tok.decoder = decoders.ByteLevel()
@@ -269,7 +292,9 @@ def _stage_prep(args):
     buf, bt = [], 0
     shard_doc0 = docs
     target = args.target_tokens
+    first_limit = min(args.shard_tokens, int(getattr(args, "first_shard_tokens", args.shard_tokens) or args.shard_tokens))
     reached = False
+    last_report = time.time()
 
     def write_shard():
         nonlocal shard, buf, bt, shard_doc0, done_tokens
@@ -293,11 +318,16 @@ def _stage_prep(args):
         arrs = encode(texts)
         buf += arrs
         bt += sum(len(a) for a in arrs)
-        if bt >= args.shard_tokens:
+        limit = first_limit if shard == 0 else args.shard_tokens
+        if bt >= limit:
             write_shard()
             if shard * args.shard_tokens >= target:
                 reached = True
                 break
+            last_report = time.time()
+        elif time.time() - last_report >= 10:
+            print(f"shard_{shard:04d}: encoding {bt/1e6:.1f}M/{limit/1e6:.1f}M tokens ...", flush=True)
+            last_report = time.time()
     if not reached and buf:
         write_shard()
     with open("prep_done.txt", "w", encoding="utf-8") as f:
@@ -329,7 +359,12 @@ class Shards:
                 return False
             if os.path.exists("prep_done.txt") and shard >= int(read_text("prep_done.txt").strip() or 0):
                 return False
-            print(f"waiting for {name} ...", flush=True)
+            msg = f"waiting for {name} (data prep is still encoding shards) ..."
+            if os.path.exists("prep.log"):
+                lines = [l for l in read_text("prep.log").splitlines() if l.strip()]
+                if lines:
+                    msg += f"\n  [prep] {lines[-1]}"
+            print(msg, flush=True)
             time.sleep(5)
         return True
 
@@ -398,6 +433,17 @@ def stage_train(args, device):
         cfg = dict(SIZES[args.size], vocab=args.vocab, block=args.block, loops=args.loops)
     model = build_model(cfg, device)
     opt = make_opt(model, args.lr, device)
+    # Bigger micro-batches use the GPU better without changing tokens/step (same step/LR/data semantics).
+    # If the larger batch does not fit, the training loop catches CUDA OOM and halves it back automatically.
+    if device == "cuda" and args.micro == 4 and args.accum >= 8 and args.accum % 2 == 0:
+        try:
+            free_mem, _ = torch.cuda.mem_get_info()
+            if free_mem > 11 * 2**30:
+                print(f"auto batch: micro {args.micro} x accum {args.accum} -> micro 8 x accum {args.accum // 2} "
+                      f"(same tokens/step)", flush=True)
+                args.micro, args.accum = 8, args.accum // 2
+        except Exception:
+            pass
     state = dict(step=0, shard=args.start_shard, offset=0)
     if ck:
         model.load_state_dict(ck["state"])
@@ -431,8 +477,9 @@ def stage_train(args, device):
     print(f"total steps {total_steps} ({total_tokens/1e9:.2f}B tokens), already at step {state['step']}, "
           f"warmup {warm}, checkpoint every {save_every} steps", flush=True)
     if sample_every:
-        print(f"text sample every {sample_every} steps: prompt {sample_prompt!r} -> continuation "
-              f"(max {max(1, min(int(args.max_new), 80))} new tokens)", flush=True)
+        print(f"text samples: right after step 1, then every {sample_every} steps (and at the last step); "
+              f"prompt {sample_prompt!r} -> continuation (max {max(1, min(int(args.max_new), 80))} new tokens)",
+              flush=True)
 
     def lr_at(s):
         if s < warm:
@@ -446,7 +493,7 @@ def stage_train(args, device):
     stop = {"flag": False}                    # Ctrl-C / kill / Colab stop => save a checkpoint and exit
     reader = Shards(cfg["block"], state["shard"], state["offset"], stop)
     info_path = "shards.json"
-    t0, t_log, tok_log = time.time(), time.time(), 0
+    t0, t_log, tok_log, tok_total = time.time(), time.time(), 0, 0
     saved_pos = None
     model.train()
     step = int(state["step"])
@@ -462,11 +509,47 @@ def stage_train(args, device):
                "state": model.state_dict(), "opt": opt.state_dict(), "data": data, "meta": meta}
         if tok_text:
             obj["tokenizer"] = tok_text
+        print(f"saving checkpoint at step {step} ({args.ckpt}) ...", flush=True)
         atomic_save(obj, args.ckpt)
         write_json(args.ckpt + ".json", dict(stage="pretrain", cfg=cfg, data=data, meta=meta))
         saved_pos = (step, reader.shard, reader.offset)
         print(f"checkpoint saved: step {step}, shard {reader.shard}, offset {reader.offset} "
               f"({args.ckpt})", flush=True)
+
+    # Optional torch.compile: warm up once with the exact training shapes; any problem -> eager mode.
+    net = model
+    if getattr(args, "compile", False) and device == "cuda" and hasattr(torch, "compile"):
+        tc = time.time()
+        print("torch.compile: compiling the model for this GPU (one-time, usually 30-90 s) ...", flush=True)
+        try:
+            cand = torch.compile(model)
+            wx = torch.zeros(args.micro, cfg["block"], dtype=torch.long, device=device)
+            wy = torch.zeros_like(wx)
+            with torch.autocast(device_type="cuda", dtype=dtype, enabled=amp):
+                _, wl = cand(wx, wy)
+            wl.backward()
+            opt.zero_grad(set_to_none=True)
+            del wx, wy, wl
+            net = cand
+            print(f"torch.compile ready in {time.time() - tc:.0f}s", flush=True)
+        except Exception as e:
+            opt.zero_grad(set_to_none=True)
+            if device == "cuda":
+                torch.cuda.empty_cache()
+            print(f"WARNING: torch.compile failed ({type(e).__name__}: {e}); continuing without it", flush=True)
+            net = model
+
+    def log_line(step_no, loss_val, rate, now):
+        eta_min = (total_steps - step_no) * tps / max(rate, 1) / 60
+        eta_s = f"{eta_min / 60:.1f}h" if eta_min >= 90 else f"{eta_min:.1f}m"
+        msg = (f"step {step_no}/{total_steps}  loss {loss_val:.3f}  lr {lr_at(step_no):.2e}  "
+               f"{rate:.0f} tok/s  elapsed {(now - t0) / 60:.1f}m  eta {eta_s}")
+        if sample_every:
+            ns = next_sample_step(step_no, total_steps, sample_every)
+            if ns is not None:
+                nm = max(0.0, (ns - step_no) * tps / max(rate, 1) / 60)
+                msg += f"  next sample step {ns} (~{nm:.1f}m)"
+        print(msg, flush=True)
 
     old = {}
     stop_sigs = [signal.SIGINT, getattr(signal, "SIGTERM", None), getattr(signal, "SIGBREAK", None)]
@@ -480,20 +563,38 @@ def stage_train(args, device):
     reason = "finished"
     try:
         while step < total_steps and not stop["flag"]:
-            for g in opt.param_groups:
-                g["lr"] = lr_at(step)
-            loss_sum, got = 0.0, 0
-            for _ in range(args.accum):
-                b = reader.next(args.micro)
-                if b is None:
+            while True:                         # retry this step with a smaller micro-batch after CUDA OOM
+                for g in opt.param_groups:
+                    g["lr"] = lr_at(step)
+                loss_sum, got = torch.zeros((), device=device), 0
+                try:
+                    for _ in range(args.accum):
+                        b = reader.next(args.micro)
+                        if b is None:
+                            break
+                        x, y = b[0].to(device), b[1].to(device)
+                        with torch.autocast(device_type="cuda" if amp else "cpu", dtype=dtype or torch.bfloat16, enabled=amp):
+                            _, loss = net(x, y)
+                        loss = loss / args.accum
+                        (scaler.scale(loss) if scaler else loss).backward()
+                        loss_sum += loss.detach()
+                        got += 1
                     break
-                x, y = b[0].to(device), b[1].to(device)
-                with torch.autocast(device_type="cuda" if amp else "cpu", dtype=dtype or torch.bfloat16, enabled=amp):
-                    _, loss = model(x, y)
-                loss = loss / args.accum
-                (scaler.scale(loss) if scaler else loss).backward()
-                loss_sum += loss.item()
-                got += 1
+                except RuntimeError as e:
+                    is_oom = device == "cuda" and (
+                        isinstance(e, getattr(torch.cuda, "OutOfMemoryError", ())) or "out of memory" in str(e).lower())
+                    if not is_oom or args.micro <= 1:
+                        raise
+                    opt.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    if net is not model:
+                        net = model
+                        print("torch.compile disabled after the out-of-memory error; continuing in eager mode", flush=True)
+                    new_micro = max(1, args.micro // 2)
+                    new_accum = max(1, int(round(tps / (new_micro * cfg["block"]))))
+                    print(f"WARNING: GPU out of memory -> retrying step {step + 1} with micro {new_micro} x accum {new_accum} "
+                          f"(same tokens/step)", flush=True)
+                    args.micro, args.accum = new_micro, new_accum
             if got == 0:
                 reason = "stopped" if stop["flag"] else "no_data"
                 opt.zero_grad(set_to_none=True)
@@ -504,18 +605,20 @@ def stage_train(args, device):
                         p.grad.mul_(args.accum / got)
             opt_step(opt, scaler, model)
             step += 1
-            tok_log += got * args.micro * cfg["block"]
-            if step % 20 == 0 or step == 1 or step == total_steps:
-                rate = tok_log / max(time.time() - t_log, 1e-9)
-                eta_h = (total_steps - step) * tps / max(rate, 1) / 3600
-                print(f"step {step}/{total_steps}  loss {loss_sum * args.accum / got:.3f}  lr {lr_at(step):.2e}  "
-                      f"{rate:.0f} tok/s  eta {eta_h:.1f}h", flush=True)
-                t_log, tok_log = time.time(), 0
+            step_tokens = got * args.micro * cfg["block"]
+            tok_log += step_tokens
+            tok_total += step_tokens
+            now = time.time()
+            if now - t_log >= 25 or step == 1 or step % 10 == 0 or step == total_steps:
+                rate = tok_log / max(now - t_log, 1e-9)
+                log_line(step, (loss_sum * args.accum / got).item(), rate, now)
+                t_log, tok_log = now, 0
             if args.bench and step >= args.bench:
+                rate = tok_total / max(now - t0, 1e-9)
                 print(f"BENCH: {rate:.0f} tokens/s on this device. {total_steps} steps = {total_tokens/1e9:.2f}B tokens "
                       f"would take {total_tokens / max(rate, 1) / 3600:.1f} hours.", flush=True)
                 return "bench"
-            if sample_every and (step % sample_every == 0 or step == total_steps):
+            if sample_every and is_sample_step(step, total_steps, sample_every):
                 try:
                     training_sample(model, tok_s, sample_prompt, device, args, raw=True, step=step, total=total_steps)
                 except Exception as e:          # a diagnostic sample must never kill a long training run
@@ -584,9 +687,12 @@ def pick_next(logits, ids, temp=0.7, top_k=40, top_p=0.95, rep=1.1, ban=(PAD,)):
 
 
 @torch.no_grad()
-def generate(model, tok, text, device, max_new=160, temp=0.7, top_k=40, top_p=0.95, rep=1.1, raw=False):
+def generate(model, tok, text, device, max_new=160, temp=0.7, top_k=40, top_p=0.95, rep=1.1, raw=False,
+             autocast_dtype=None):
     """Generate a reply using a preallocated KV cache (fast on CPU too).
-    raw=True continues the prompt as plain text (story mode); otherwise uses <user> ... <bot> chat format."""
+    raw=True continues the prompt as plain text (story mode); otherwise uses <user> ... <bot> chat format.
+    autocast_dtype (e.g. torch.float16 on a T4) runs the model under autocast with a matching KV cache,
+    which makes training samples much faster on GPU."""
     model.eval()
     q = tok.encode(text).ids
     block = model.block
@@ -599,9 +705,16 @@ def generate(model, tok, text, device, max_new=160, temp=0.7, top_k=40, top_p=0.
         ids = [USER] + q + [BOT]
         ban = (PAD, USER, BOT)
     w = next(model.parameters())
-    cache = model.make_cache(1, device=w.device, dtype=w.dtype)
-    logits, _ = model(torch.tensor([ids], device=device), cache=cache, pos_offset=0)
-    cur = logits[0, -1]
+    cache = model.make_cache(1, device=w.device, dtype=autocast_dtype or w.dtype)
+    ac_dev = "cuda" if device == "cuda" else "cpu"
+    ac_dtype = autocast_dtype or torch.bfloat16
+
+    def forward(ids_in, pos):
+        with torch.autocast(device_type=ac_dev, dtype=ac_dtype, enabled=autocast_dtype is not None):
+            logits, _ = model(torch.tensor([ids_in], device=device), cache=cache, pos_offset=pos)
+        return logits[0, -1].float()
+
+    cur = forward(ids, 0)
     out = []
     for _ in range(max(0, int(max_new))):
         nxt = pick_next(cur, ids, temp=temp, top_k=top_k, top_p=top_p, rep=rep, ban=ban)
@@ -612,8 +725,7 @@ def generate(model, tok, text, device, max_new=160, temp=0.7, top_k=40, top_p=0.
         pos = len(ids) - 1                 # position slot of the token we just appended
         if pos >= block:                   # context window is full
             break
-        logits, _ = model(torch.tensor([[nxt]], device=device), cache=cache, pos_offset=pos)
-        cur = logits[0, -1]
+        cur = forward([nxt], pos)
     return tok.decode(out)
 
 
@@ -629,9 +741,11 @@ def training_sample(model, tok, prompt, device, args, raw=True, step=None, total
     cuda_rng = torch.cuda.get_rng_state_all() if device == "cuda" and torch.cuda.is_available() else None
     was_training = model.training
     model.eval()
+    ts = time.time()
+    dtype, _, amp = amp_setup(device)
     try:
         out = generate(model, tok, prompt, device, max_new=n_new, temp=args.temp, top_k=args.top_k,
-                       top_p=args.top_p, rep=args.rep, raw=raw)
+                       top_p=args.top_p, rep=args.rep, raw=raw, autocast_dtype=dtype if amp else None)
     finally:
         model.train(was_training)
         torch.random.set_rng_state(cpu_rng)
@@ -639,7 +753,8 @@ def training_sample(model, tok, prompt, device, args, raw=True, step=None, total
             torch.cuda.set_rng_state_all(cuda_rng)
     out = out.strip()
     where = f"step {step}/{total}" if step is not None else "now"
-    settings = f"temp {args.temp}, top_k {args.top_k}, top_p {args.top_p}, rep {args.rep}, max_new {n_new}"
+    settings = (f"temp {args.temp}, top_k {args.top_k}, top_p {args.top_p}, rep {args.rep}, "
+                f"max_new {n_new}, {time.time() - ts:.1f}s")
     if raw:
         print(f"\n===== TRAINING SAMPLE  [{tag} {where}]  ({settings}) =====\n"
               f"prompt: {prompt}\nsample: {out}\n"
@@ -669,8 +784,9 @@ def stage_sft(args, device):
     sample_every = max(0, int(getattr(args, "sampleevery", 0) or 0))
     sample_prompt = (getattr(args, "sampleprompt", "") or "").strip() or "Once upon a time"
     if sample_every:
-        print(f"chat sample every {sample_every} SFT steps: prompt {sample_prompt!r} -> VSLM-1 answer "
-              f"(max {max(1, min(int(args.max_new), 80))} new tokens)", flush=True)
+        print(f"chat samples: right after SFT step 1, then every {sample_every} SFT steps (and at the last step); "
+              f"prompt {sample_prompt!r} -> VSLM-1 answer (max {max(1, min(int(args.max_new), 80))} new tokens)",
+              flush=True)
 
     pairs = [] if args.persona_only else load_chat_pairs()[:args.sft_pairs]
     for _ in range(args.persona):
@@ -705,14 +821,14 @@ def stage_sft(args, device):
         lr = args.sft_lr * min(1.0, (step + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, args.sft_steps))))
         for g in opt.param_groups:
             g["lr"] = lr
-        tot = 0.0
+        tot = torch.zeros((), device=device)
         for _ in range(args.accum):
             x, y = batch(ex, args.micro)
             with torch.autocast(device_type="cuda" if amp else "cpu", dtype=dtype or torch.bfloat16, enabled=amp):
                 _, loss = model(x, y)
             loss = loss / args.accum
             (scaler.scale(loss) if scaler else loss).backward()
-            tot += loss.item()
+            tot += loss.detach()
         opt_step(opt, scaler, model)
         if step % 50 == 0 or step == args.sft_steps - 1 or step == 0:
             model.eval()
@@ -720,9 +836,9 @@ def stage_sft(args, device):
                 vx, vy = batch(val, min(16, len(val)))
                 _, vl = model(vx, vy)
             model.train()
-            print(f"[sft] step {step + 1}/{args.sft_steps}  train {tot / max(1, args.accum):.3f}  val {vl.item():.3f}  "
+            print(f"[sft] step {step + 1}/{args.sft_steps}  train {tot.item() * args.accum:.3f}  val {vl.item():.3f}  "
                   f"{time.time()-t0:.0f}s", flush=True)
-        if sample_every and ((step + 1) % sample_every == 0 or step == args.sft_steps - 1):
+        if sample_every and (step == 0 or (step + 1) % sample_every == 0 or step == args.sft_steps - 1):
             try:
                 training_sample(model, tok, sample_prompt, device, args, raw=False,
                                 step=step + 1, total=args.sft_steps, tag="sft")
@@ -917,11 +1033,14 @@ def stage_auto(args, device):
             block = sc["cfg"]["block"] if resume else args.block
             total_steps = total_steps_of(args, block)
             tps = args.micro * args.accum * block
-            # enough data for the whole target plus a safety margin of 2 shards
-            target_tokens = int(total_steps * tps * 1.05) + 2 * args.shard_tokens
-            cmd = [sys.executable, script, "--stage", "prep", "--vocab", str(args.vocab),
+            first_eff = min(args.shard_tokens, int(getattr(args, "first_shard_tokens", args.shard_tokens) or args.shard_tokens))
+            # Enough data for the whole target plus a margin. The first shard is smaller (so training can start
+            # sooner), so account for its shortfall when translating tokens into shard indices.
+            target_tokens = int(total_steps * tps * 1.02) + args.shard_tokens // 2 + (args.shard_tokens - first_eff)
+            cmd = [sys.executable, "-u", script, "--stage", "prep", "--vocab", str(args.vocab),
                    "--dataset", args.dataset, "--dataset_name", args.dataset_name,
                    "--target_tokens", str(target_tokens), "--shard_tokens", str(args.shard_tokens),
+                   "--first_shard_tokens", str(first_eff),
                    "--val_tokens", str(args.val_tokens), "--tok_docs", str(args.tok_docs),
                    "--start_doc", str(start_doc), "--start_shard", str(start_shard)]
             if args.data_files:
@@ -931,17 +1050,19 @@ def stage_auto(args, device):
             try:
                 first = f"shard_{start_shard:04d}.done"
                 last_msg = 0.0
+                print("Starting data prep in the background; training begins as soon as the first shard is ready.",
+                      flush=True)
                 while not os.path.exists(first):
                     if proc.poll() is not None:
                         logf.flush()
                         print(read_text("prep.log")[-3000:])
                         raise SystemExit("data prep failed, see the log above")
-                    if time.time() - last_msg > 15:          # show prep progress while training waits
+                    if time.time() - last_msg > 7:           # show prep progress while training waits
                         lines = [l for l in read_text("prep.log").splitlines() if l.strip()]
                         print(f"[prep] {lines[-1] if lines else 'starting (downloading dataset / training tokenizer) ...'}",
                               flush=True)
                         last_msg = time.time()
-                    time.sleep(2)
+                    time.sleep(1.5)
                 for f in ("tok.json", "val.npy"):
                     shutil.copy(f, os.path.join(P, f))
                 a = argparse.Namespace(**vars(args))
@@ -1040,6 +1161,12 @@ def stage_selftest(args, device):
         assert pick_next(lg, [], temp=1.0, top_k=0, top_p=0.01, rep=1.0, ban=()) == 1       # tiny nucleus
         assert pick_next(torch.tensor([9.0, 1.0, 2.0]), [], temp=0.0, top_k=0, top_p=1.0, rep=1.0, ban=(0,)) == 2
         print("ok: sampler (greedy, repetition penalty, top_k, top_p, banned ids)", flush=True)
+        assert next_sample_step(0, 1000, 100) == 1 and next_sample_step(1, 1000, 100) == 100
+        assert next_sample_step(100, 1000, 100) == 200 and next_sample_step(950, 1000, 100) == 1000
+        assert next_sample_step(1000, 1000, 100) is None
+        assert is_sample_step(1, 1000, 100) and is_sample_step(100, 1000, 100) and is_sample_step(1000, 1000, 100)
+        assert not is_sample_step(50, 1000, 100)
+        print("ok: sample schedule (right after step 1, then every N, last step)", flush=True)
 
         # ---- step-driven training
         b = argparse.Namespace(**vars(args))
@@ -1116,6 +1243,10 @@ def stage_selftest(args, device):
         got = generate(model, tk, q, device, max_new=12, temp=0.0, rep=1.0)
         assert got == tk.decode(want), (got, tk.decode(want))
         print("ok: KV-cache generation matches plain forward (greedy)", flush=True)
+        got_ac = generate(model, tk, q, device, max_new=12, temp=0.0, rep=1.0,
+                          autocast_dtype=(torch.float16 if device == "cuda" else torch.bfloat16))
+        assert isinstance(got_ac, str)
+        print("ok: autocast KV-cache generation works (used by fast training samples)", flush=True)
 
         t = argparse.Namespace(**vars(args))
         t.model, t.prompts, t.interactive, t.samples = "t.model", "hello||who are you", False, 2
@@ -1135,6 +1266,11 @@ def stage_selftest(args, device):
 # CLI
 # ----------------------------------------------------------------------------
 def main():
+    for stream in (sys.stdout, sys.stderr):      # never crash on odd tokenizer bytes / Windows consoles
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="VSLM-1 engine (looped transformer, train on Colab, run anywhere)")
     ap.add_argument("--stage", choices=["auto", "prep", "train", "sft", "export", "test", "run", "info", "selftest"],
                     required=True)
@@ -1167,9 +1303,12 @@ def main():
     ap.add_argument("--dataset_name", default="sample-10BT")
     ap.add_argument("--data_files", default="", help="prep: optional local dataset files (e.g. with --dataset json)")
     ap.add_argument("--target_tokens", type=float, default=5.5e9, help="prep stops after this many tokens")
-    ap.add_argument("--shard_tokens", type=int, default=50_000_000)
+    ap.add_argument("--shard_tokens", type=int, default=10_000_000)
+    ap.add_argument("--first_shard_tokens", type=int, default=2_000_000,
+                    help="prep: size of the very first shard; smaller = training starts sooner")
     ap.add_argument("--val_tokens", type=int, default=300_000)
-    ap.add_argument("--tok_docs", type=int, default=60000)
+    ap.add_argument("--tok_docs", type=int, default=20000,
+                    help="prep: dataset docs used to train the tokenizer (fewer = faster start)")
     ap.add_argument("--max_ahead", type=int, default=6, help="prep waits when this many shards are unread")
     ap.add_argument("--start_doc", type=int, default=0, help="prep: resume the stream at this doc")
     ap.add_argument("--start_shard", type=int, default=0)
@@ -1185,9 +1324,11 @@ def main():
     ap.add_argument("--resume", action="store_true", help="continue training from --ckpt")
     ap.add_argument("--save_every", type=int, default=300, help="train: autosave .checkpoint every N steps")
     ap.add_argument("--sampleevery", "--sample_every", dest="sampleevery", type=int, default=0,
-                    help="train/sft: print a text sample every N steps to see how training is going (0 = off)")
+                    help="train/sft: print a text sample right after step 1 and then every N steps (0 = off)")
     ap.add_argument("--sampleprompt", "--sample_prompt", dest="sampleprompt", default="Once upon a time",
                     help="train/sft: prompt for --sampleevery (pretrain continues it as text; SFT answers it as chat)")
+    ap.add_argument("--compile", action="store_true",
+                    help="train: use torch.compile on CUDA when available (one-time compile, then faster steps)")
     ap.add_argument("--max_hours", type=float, default=0, help="train: save & stop after this many hours (0 = off)")
     ap.add_argument("--bench", type=int, default=0, help="run N steps, print tokens/s, exit")
     # sft

@@ -12,6 +12,15 @@ import shutil
 import subprocess
 import sys
 
+# 0) Make sure the working directory still exists: Cell 4 can delete /content/vslm while the
+#    notebook is "in" it, which makes git/pip fail with "Unable to read current working directory".
+for _d in (CONTENT, os.path.dirname(CONTENT) or "/", "/", os.path.expanduser("~")):
+    try:
+        os.chdir(_d)
+        break
+    except OSError:
+        continue
+
 # 1) Mount Google Drive (checkpoints and .model files live in DRIVE_DIR)
 try:
     from google.colab import drive
@@ -116,7 +125,7 @@ else:
     _fresh_install()
 
 # 3) Install the two extra libraries the engine needs (torch is already on Colab)
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets"], check=True)
+_run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets"])
 
 os.chdir(REPO_DIR)
 commit_file = os.path.join(REPO_DIR, ".vslm_commit")

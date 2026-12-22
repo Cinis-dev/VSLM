@@ -14,6 +14,15 @@ DRIVE_DIRS = [f"{CONTENT}/drive/MyDrive/vslm", f"{CONTENT}/drive/MyDrive/vslm_te
 import os
 import shutil
 
+# Leave any folder we are about to delete first: otherwise the notebook's working directory points
+# at a deleted folder and the next Cell 1 fails in git/pip with "Unable to read current working directory".
+for _d in (CONTENT, os.path.dirname(CONTENT) or "/", "/", os.path.expanduser("~")):
+    try:
+        os.chdir(_d)
+        break
+    except OSError:
+        continue
+
 
 def _force_remove(func, path, _exc):
     try:                       # read-only files (e.g. .git objects on Windows): make writable and retry

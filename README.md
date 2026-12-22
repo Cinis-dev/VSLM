@@ -62,6 +62,9 @@ of the normal flow. Step-by-step details: [`INSTRUCTIONS.md`](INSTRUCTIONS.md).
 - Self-repairing: a leftover/broken `/content/vslm` folder is replaced, clones go into a temporary
   folder first, and if `git` still fails it prints the git error and falls back to downloading the
   `main` branch as a `.zip` over HTTPS.
+- If the notebook's working directory was deleted (e.g. after Cell 4 removed `/content/vslm` while
+  the notebook was inside it) it first switches back to `/content`, which fixes git/pip errors like
+  `Unable to read current working directory`.
 - Installs `tokenizers` and `datasets` (PyTorch is already on Colab).
 
 <!-- CELL1:START -->
@@ -79,6 +82,15 @@ import os
 import shutil
 import subprocess
 import sys
+
+# 0) Make sure the working directory still exists: Cell 4 can delete /content/vslm while the
+#    notebook is "in" it, which makes git/pip fail with "Unable to read current working directory".
+for _d in (CONTENT, os.path.dirname(CONTENT) or "/", "/", os.path.expanduser("~")):
+    try:
+        os.chdir(_d)
+        break
+    except OSError:
+        continue
 
 # 1) Mount Google Drive (checkpoints and .model files live in DRIVE_DIR)
 try:
@@ -184,7 +196,7 @@ else:
     _fresh_install()
 
 # 3) Install the two extra libraries the engine needs (torch is already on Colab)
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets"], check=True)
+_run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets"])
 
 os.chdir(REPO_DIR)
 commit_file = os.path.join(REPO_DIR, ".vslm_commit")
@@ -402,6 +414,15 @@ DRIVE_DIRS = [f"{CONTENT}/drive/MyDrive/vslm", f"{CONTENT}/drive/MyDrive/vslm_te
 import os
 import shutil
 
+# Leave any folder we are about to delete first: otherwise the notebook's working directory points
+# at a deleted folder and the next Cell 1 fails in git/pip with "Unable to read current working directory".
+for _d in (CONTENT, os.path.dirname(CONTENT) or "/", "/", os.path.expanduser("~")):
+    try:
+        os.chdir(_d)
+        break
+    except OSError:
+        continue
+
 
 def _force_remove(func, path, _exc):
     try:                       # read-only files (e.g. .git objects on Windows): make writable and retry
@@ -607,7 +628,7 @@ Training samples from the terminal: add `--sampleevery 100 --sampleprompt "Once 
 | Problem | Fix |
 |---|---|
 | Notebook link gives 404 | The change is not on `main` yet: use a blank Colab notebook (`https://colab.research.google.com/#create=true`) and paste the cells, or open `VSLM_Colab.ipynb` from the branch on GitHub. |
-| Cell 1 fails in `git clone` (exit code 128) | Replace Cell 1 with the current version from this README/notebook and run it again: it replaces any leftover/broken `/content/vslm` folder and falls back to a zip download if git fails. |
+| Cell 1 fails in `git clone` (exit code 128) or `Unable to read current working directory` | Replace Cell 1 (and Cell 4) with the current versions from this README/notebook and run Cell 1 again: it resets a deleted working directory to `/content`, replaces any leftover/broken `/content/vslm` folder, and falls back to a zip download if git fails. Cell 4 now leaves deleted folders before wiping them. |
 | `Google Drive is not mounted` | Run Cell 1 first (it mounts Drive), then Cell 2 again. |
 | Cell 2 says `nothing to train` | The checkpoint already reached `STEPS`. Raise `STEPS` to train further. |
 | Session died / Colab disconnected | Nothing is lost beyond the work since the last autosave. Run Cell 1 and Cell 2 again: it resumes from Drive. Lower `SAVE_EVERY` or set `MAX_HOURS` to lose less. |

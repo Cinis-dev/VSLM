@@ -37,9 +37,10 @@ Everything that must survive lives on Google Drive in `/content/drive/MyDrive/vs
 ## Step 1 - Cell 1: download / update the code
 
 Copy-paste this cell and run it. Do this at the start of every Colab session. It is safe to re-run:
-a leftover/broken `/content/vslm` folder is replaced automatically, and if `git` fails the cell
-prints the git error and downloads the `main` branch as a `.zip` instead (so it no longer stops with
-`CalledProcessError ... exit status 128`).
+it first switches back to `/content` if the notebook's working directory was deleted (fixes
+`Unable to read current working directory`), a leftover/broken `/content/vslm` folder is replaced
+automatically, and if `git` fails the cell prints the git error and downloads the `main` branch as a
+`.zip` instead (so it no longer stops with `CalledProcessError ... exit status 128`).
 
 <!-- CELL1:START -->
 ```python
@@ -56,6 +57,15 @@ import os
 import shutil
 import subprocess
 import sys
+
+# 0) Make sure the working directory still exists: Cell 4 can delete /content/vslm while the
+#    notebook is "in" it, which makes git/pip fail with "Unable to read current working directory".
+for _d in (CONTENT, os.path.dirname(CONTENT) or "/", "/", os.path.expanduser("~")):
+    try:
+        os.chdir(_d)
+        break
+    except OSError:
+        continue
 
 # 1) Mount Google Drive (checkpoints and .model files live in DRIVE_DIR)
 try:
@@ -161,7 +171,7 @@ else:
     _fresh_install()
 
 # 3) Install the two extra libraries the engine needs (torch is already on Colab)
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets"], check=True)
+_run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets"])
 
 os.chdir(REPO_DIR)
 commit_file = os.path.join(REPO_DIR, ".vslm_commit")
@@ -493,6 +503,15 @@ DRIVE_DIRS = [f"{CONTENT}/drive/MyDrive/vslm", f"{CONTENT}/drive/MyDrive/vslm_te
 
 import os
 import shutil
+
+# Leave any folder we are about to delete first: otherwise the notebook's working directory points
+# at a deleted folder and the next Cell 1 fails in git/pip with "Unable to read current working directory".
+for _d in (CONTENT, os.path.dirname(CONTENT) or "/", "/", os.path.expanduser("~")):
+    try:
+        os.chdir(_d)
+        break
+    except OSError:
+        continue
 
 
 def _force_remove(func, path, _exc):

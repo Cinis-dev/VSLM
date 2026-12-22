@@ -1,27 +1,32 @@
 """
-VSLM-1 engine  -  ~250M unique params, LOOPED (layers reused twice), up to 5.5B training tokens
-------------------------------------------------------------------------------------------
-Streaming, resumable pipeline for a huge run:
-
+VSLM-1 engine  -  ~250M unique params, LOOPED (layers reused twice), streaming web-text training
+------------------------------------------------------------------------------------------------
+Stages:
   prep   : streams a web-text dataset (default FineWeb-Edu sample-10BT), trains a 32k BPE tokenizer,
-           tokenizes into uint16 shards (shard_0000.npy, ...). Run it IN THE BACKGROUND, next to train.
-           Consumed shards are deleted by train, so disk stays small.
-  train  : pretrains the looped transformer, single pass over the shards, 1 time. Saves a resumable
-           checkpoint (model + optimizer + data position). LR = warmup, constant, then linear decay over
-           the last 15% of --total_tokens (so you can pick the end point late).
+           tokenizes into uint16 shards (shard_0000.npy, ...). Runs IN THE BACKGROUND next to train.
+           Consumed shards are deleted by train, so the local disk stays small.
+  train  : pretrains the looped transformer, single pass over the shards. Saves a resumable
+           .checkpoint (model + optimizer + data position + tokenizer). Target length is either
+           --steps N (total optimizer steps, resumable; raise N later to train further) or
+           --total_tokens (steps derived from the token budget). LR = warmup, constant, then linear
+           decay over the last 15% of the target steps.
   sft    : fine-tunes on real Q&A whose answers are rewritten into VSLM-1 speech (rockyfy) + persona pairs.
-  auto   : ONE command for Colab: prep in background + train/resume + sft + write .model, everything that must
-           survive lives in --persist (Google Drive). Safe to run again and again: it resumes.
-  test   : loads a .model and answers prompts (defaults, --prompts "a||b", or --interactive).
-  selftest: offline tiny end-to-end test (train, resume, sft, export, run). Prints SELFTEST PASSED.
-  export : turns a .checkpoint into a .model.
-  run    : chats with a .model (one file, tokenizer included).
+  auto   : ONE command for Colab: prep in background + train/resume + sft + write .model; everything
+           that must survive lives in --persist (Google Drive). Safe to run again and again: it resumes.
+  test   : loads a .model and answers prompts (defaults, --prompts "a||b", or --interactive) with the
+           sampling settings --temp --top_k --top_p --rep --max_new --samples.
+  run    : chats with a .model in the terminal.
+  export : turns a .checkpoint into a .model (the tokenizer is embedded in new checkpoints).
   info   : prints what is inside a .checkpoint or .model.
+  selftest: offline tiny end-to-end test (train, resume, sft, export, sampling, cache). Prints SELFTEST PASSED.
 
 File formats (both are torch files with a "format" header, loaded with weights_only=True):
-  .checkpoint  full training state: fp32 weights + optimizer + data position + config. Used to CONTINUE training
-               (--stage train --resume --ckpt X.checkpoint). Big (about 3 GB at 250M). Written atomically.
-  .model       inference file: fp16 weights + config + the tokenizer embedded. About 0.5 GB. Run with --stage run.
+  .checkpoint  full training state: fp32 weights + optimizer + data position + config (+ tokenizer). Used
+               to CONTINUE training (--stage train --resume --ckpt X.checkpoint) or to export a .model.
+               Big (about 3 GB at 250M). Written atomically. A small X.checkpoint.json sidecar next to it
+               holds the step/config/data position, readable without loading gigabytes.
+  .model       inference file: fp16 weights + config + the tokenizer embedded. About 0.5 GB. Run with
+               --stage run --model X.model, --stage test, or the local `running engine/chat.py`.
 
 Model code (the loop: same layers run --loops times) comes from vslm_core.py; the speech rewriting from vslm2.py.
 Needs: torch, tokenizers, datasets, numpy.
@@ -34,6 +39,7 @@ import os
 import random
 import signal
 import time
+import traceback
 
 import numpy as np
 import torch
@@ -49,6 +55,11 @@ SIZES = {
     "100m": dict(d=768, layers=12, heads=12),    # ~110M
     "tiny": dict(d=128, layers=2, heads=4),      # smoke test only
 }
+CKPT_FMT, MODEL_FMT = "vslm-checkpoint", "vslm-model"
+
+DEFAULT_PROMPTS = ["hello", "who are you", "how do you think", "what is the capital of France?",
+                   "what is photosynthesis", "give me three tips for sleeping better", "i am sad",
+                   "tell me a joke", "what is 7 times 6"]
 
 
 # ----------------------------------------------------------------------------
@@ -67,6 +78,13 @@ def build_model(cfg, device, drop=0.0):
         if n.endswith("proj.weight") or n.endswith("fc2.weight"):
             nn.init.normal_(p, std=s)
     return m
+
+
+def total_steps_of(args, block):
+    """Total pretraining steps: --steps N if given (> 0), otherwise derived from --total_tokens."""
+    if getattr(args, "steps", 0) and args.steps > 0:
+        return int(args.steps)
+    return max(1, int(args.total_tokens // (args.micro * args.accum * block)))
 
 
 def amp_setup(device):
@@ -96,17 +114,32 @@ def make_opt(model, lr, device, wd=0.1):
                              lr=lr, betas=(0.9, 0.95), fused=(device == "cuda"))
 
 
+def read_text(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def write_json(path, obj):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f)
+
+
 def load_tok(path="tok.json"):
     from tokenizers import Tokenizer
     return Tokenizer.from_file(path)
 
 
 def atomic_save(obj, path):
-    torch.save(obj, path + ".tmp")
-    os.replace(path + ".tmp", path)
-
-
-CKPT_FMT, MODEL_FMT = "vslm-checkpoint", "vslm-model"
+    tmp = path + ".tmp"
+    try:
+        torch.save(obj, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def load_file(path, device, fmt):
@@ -119,9 +152,15 @@ def load_file(path, device, fmt):
     return ck
 
 
-def export_model(ck, out, tok_path):
-    obj = {"format": MODEL_FMT, "version": 1, "cfg": ck["cfg"],
-           "tokenizer": open(tok_path).read(),
+def export_model(ck, out, tok_path=None):
+    """Write a chat-ready .model (fp16 weights + tokenizer) from a loaded .checkpoint dict."""
+    tok_json = ck.get("tokenizer")
+    if not tok_json:
+        if tok_path and os.path.exists(tok_path):
+            tok_json = read_text(tok_path)
+        else:
+            raise SystemExit("cannot export: the checkpoint has no embedded tokenizer and --tok was not found")
+    obj = {"format": MODEL_FMT, "version": 1, "cfg": ck["cfg"], "tokenizer": tok_json,
            "state": {k: v.half() for k, v in ck["state"].items() if k != "head.weight"},  # head is tied
            "meta": dict(ck.get("meta", {}))}
     atomic_save(obj, out)
@@ -154,11 +193,28 @@ def doc_batches(ds, n=1000):
 
 
 def stage_prep(args):
+    """Wrapper: if prep crashes it leaves prep_failed.txt so a waiting trainer does not hang."""
+    if os.path.exists("prep_failed.txt"):
+        os.remove("prep_failed.txt")
+    try:
+        _stage_prep(args)
+    except BaseException:
+        with open("prep_failed.txt", "w", encoding="utf-8") as f:
+            f.write(traceback.format_exc())
+        raise
+
+
+def _stage_prep(args):
     from datasets import load_dataset
     from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
 
     def open_stream():
-        return load_dataset(args.dataset, name=args.dataset_name or None, split="train", streaming=True)
+        kw = dict(split="train", streaming=True)
+        if args.dataset_name and not args.data_files:
+            kw["name"] = args.dataset_name
+        if args.data_files:
+            kw["data_files"] = args.data_files
+        return load_dataset(args.dataset, **kw)
 
     if not os.path.exists("tok.json"):
         print("training tokenizer ...", flush=True)
@@ -167,6 +223,8 @@ def stage_prep(args):
             if i >= args.tok_docs:
                 break
             texts.append(r["text"])
+            if i and i % 5000 == 0:
+                print(f"tokenizer data: {i}/{args.tok_docs} docs", flush=True)
         chat = load_chat_pairs()[:20000]
         texts += [q + " " + a for q, a in chat]
         tok = Tokenizer(models.BPE())
@@ -184,7 +242,7 @@ def stage_prep(args):
         ds = ds.skip(args.start_doc)
     docs = args.start_doc
     shard = args.start_shard
-    info = json.load(open("shards.json")) if os.path.exists("shards.json") else {}
+    info = json.loads(read_text("shards.json")) if os.path.exists("shards.json") else {}
 
     def encode(texts):
         return [np.array(e.ids + [EOS], dtype=np.uint16) for e in tok.encode_batch(texts)]
@@ -202,35 +260,46 @@ def stage_prep(args):
         np.save("val.npy", np.concatenate(vbuf))
         print(f"val.npy: {vt/1e6:.2f}M tokens", flush=True)
     elif not os.path.exists("val.npy"):
-        raise SystemExit("val.npy missing: upload the original val.npy before resuming prep")
+        raise SystemExit("val.npy missing: it must be copied next to the checkpoint before resuming prep")
 
     t0 = time.time()
     done_tokens = 0
     buf, bt = [], 0
     shard_doc0 = docs
+    target = args.target_tokens
+    reached = False
+
+    def write_shard():
+        nonlocal shard, buf, bt, shard_doc0, done_tokens
+        while len(glob.glob("shard_*.done")) >= args.max_ahead:   # do not run far ahead of train
+            time.sleep(5)
+        name = f"shard_{shard:04d}"
+        np.save(name + ".tmp.npy", np.concatenate(buf))
+        os.replace(name + ".tmp.npy", name + ".npy")
+        info[str(shard)] = shard_doc0
+        write_json("shards.json", info)
+        open(name + ".done", "w").close()
+        done_tokens += bt
+        print(f"{name}: {bt/1e6:.1f}M tokens, docs {docs}, {done_tokens/1e6:.0f}M tok this run, "
+              f"{done_tokens/max(time.time()-t0, 1e-9)/1e6:.2f}M tok/s", flush=True)
+        shard += 1
+        buf, bt = [], 0
+        shard_doc0 = docs
+
     for texts in it:
         docs += len(texts)
         arrs = encode(texts)
         buf += arrs
         bt += sum(len(a) for a in arrs)
         if bt >= args.shard_tokens:
-            while len(glob.glob("shard_*.done")) >= args.max_ahead:   # do not run far ahead of train
-                time.sleep(20)
-            name = f"shard_{shard:04d}"
-            np.save(name + ".tmp.npy", np.concatenate(buf))
-            os.replace(name + ".tmp.npy", name + ".npy")
-            info[str(shard)] = shard_doc0
-            json.dump(info, open("shards.json", "w"))
-            open(name + ".done", "w").close()
-            done_tokens += bt
-            print(f"{name}: {bt/1e6:.1f}M tokens, docs {docs}, {done_tokens/1e6:.0f}M tok total, "
-                  f"{done_tokens/(time.time()-t0)/1e6:.2f}M tok/s", flush=True)
-            shard += 1
-            buf, bt = [], 0
-            shard_doc0 = docs
-            if shard * args.shard_tokens >= args.target_tokens:
+            write_shard()
+            if shard * args.shard_tokens >= target:
+                reached = True
                 break
-    open("prep_done.txt", "w").write(str(shard))
+    if not reached and buf:
+        write_shard()
+    with open("prep_done.txt", "w", encoding="utf-8") as f:
+        f.write(str(shard))
     print("prep finished, shards:", shard, flush=True)
 
 
@@ -238,37 +307,56 @@ def stage_prep(args):
 # TRAIN
 # ----------------------------------------------------------------------------
 class Shards:
-    """Single pass over shards in order; random chunk order inside a shard. Position is resumable."""
+    """Resumable sequential reader over shard_XXXX.npy files (random chunk order inside a shard).
+    Position = (shard, offset). It never advances past the last available shard: when no further
+    shard is coming (prep finished / failed / stopped), ok becomes False and the position stays
+    valid for a later resume."""
 
-    def __init__(self, block, shard, offset):
-        self.block, self.shard, self.offset = block, shard, offset
-        self.ok = self._load()
+    def __init__(self, block, shard, offset, stop=None):
+        self.block, self.shard, self.offset, self.stop = block, shard, offset, stop
+        self.a = self.perm = None
+        self.ok = self._load(shard)
 
-    def _load(self):
-        name = f"shard_{self.shard:04d}"
+    def _wait_ready(self, shard):
+        name = f"shard_{shard:04d}"
         while not os.path.exists(name + ".done"):
-            if os.path.exists("prep_done.txt") and self.shard >= int(open("prep_done.txt").read()):
+            if self.stop is not None and self.stop["flag"]:
+                return False
+            if os.path.exists("prep_failed.txt"):
+                print("data prep failed, training stops here:\n" + read_text("prep_failed.txt")[-2000:], flush=True)
+                return False
+            if os.path.exists("prep_done.txt") and shard >= int(read_text("prep_done.txt").strip() or 0):
                 return False
             print(f"waiting for {name} ...", flush=True)
-            time.sleep(30)
-        self.a = np.load(name + ".npy")
-        n = (len(self.a) - 1) // self.block
-        self.perm = np.random.RandomState(self.shard).permutation(n)
+            time.sleep(5)
         return True
 
+    def _load(self, shard):
+        if not self._wait_ready(shard):
+            return False
+        self.a = np.load(f"shard_{shard:04d}.npy")
+        n = (len(self.a) - 1) // self.block
+        self.perm = np.random.RandomState(shard).permutation(n)
+        return True
+
+    def _advance(self):
+        nxt = self.shard + 1
+        if not self._wait_ready(nxt):
+            return False
+        for ext in (".npy", ".done"):          # consumed shard: free the local disk
+            p = f"shard_{self.shard:04d}{ext}"
+            if os.path.exists(p):
+                os.remove(p)
+        self.shard, self.offset = nxt, 0
+        return self._load(nxt)
+
     def next(self, bs):
+        while self.offset + bs > len(self.perm):   # do not cross shard boundaries inside one batch
+            if not self._advance():
+                self.ok = False
+                return None
         rows = []
         for _ in range(bs):
-            if self.offset >= len(self.perm):
-                old = f"shard_{self.shard:04d}"
-                for ext in (".npy", ".done"):
-                    if os.path.exists(old + ext):
-                        os.remove(old + ext)
-                self.shard += 1
-                self.offset = 0
-                if not self._load():
-                    self.ok = False
-                    return None
             i = int(self.perm[self.offset]) * self.block
             self.offset += 1
             rows.append(self.a[i:i + self.block + 1])
@@ -294,12 +382,13 @@ def evaluate(model, val, block, micro, device, dtype, amp, n_chunks=16):
 
 def stage_train(args, device):
     dtype, scaler, amp = amp_setup(device)
-    ck = None
+    ck, ck_meta = None, {}
     if args.resume:
         ck = load_file(args.ckpt, device, CKPT_FMT)
         if ck.get("stage") != "pretrain":
             raise SystemExit(f"{args.ckpt} is a '{ck.get('stage')}' checkpoint, not a pretrain one")
         cfg = ck["cfg"]                      # the checkpoint decides the architecture
+        ck_meta = ck.get("meta", {})
         args.block = cfg["block"]
     else:
         if os.path.exists(args.ckpt):
@@ -313,16 +402,20 @@ def stage_train(args, device):
         opt.load_state_dict(ck["opt"])
         state = ck["data"]
         print(f"resumed from {args.ckpt}: step {state['step']}, shard {state['shard']}, "
-              f"offset {state['offset']}, {ck['meta'].get('tokens_seen', 0)/1e6:.0f}M tokens seen", flush=True)
+              f"offset {state['offset']}, {ck_meta.get('tokens_seen', 0)/1e6:.1f}M tokens seen", flush=True)
         del ck
-    print(f"size={args.size} unique params ~{count_unique(cfg)/1e6:.0f}M (actual "
-          f"{sum(p.numel() for p in model.parameters())/1e6:.0f}M), loops x{args.loops}, "
-          f"block {args.block}, dtype {dtype}", flush=True)
-
-    tps = args.micro * args.accum * args.block
-    total_steps = int(args.total_tokens // tps)
-    warm = min(500, max(1, total_steps // 10))
+    tps = args.micro * args.accum * cfg["block"]
+    total_steps = total_steps_of(args, cfg["block"])
+    total_tokens = total_steps * tps
+    # keep the original warmup length when STEPS is raised later, so the LR does not re-warm
+    warm = int(ck_meta.get("warmup_steps", min(500, max(1, total_steps // 10))))
     decay_start = int(total_steps * 0.85)
+    save_every = max(1, int(args.save_every))
+    print(f"size={args.size} unique params ~{count_unique(cfg)/1e6:.0f}M (actual "
+          f"{sum(p.numel() for p in model.parameters())/1e6:.0f}M), loops x{cfg['loops']}, "
+          f"block {cfg['block']}, dtype {dtype}, tokens/step {tps}", flush=True)
+    print(f"total steps {total_steps} ({total_tokens/1e9:.2f}B tokens), already at step {state['step']}, "
+          f"warmup {warm}, checkpoint every {save_every} steps", flush=True)
 
     def lr_at(s):
         if s < warm:
@@ -332,111 +425,188 @@ def stage_train(args, device):
         p = (s - decay_start) / max(1, total_steps - decay_start)
         return args.lr * (1 - 0.9 * min(1.0, p))
 
+    tok_text = read_text(args.tok) if args.tok and os.path.exists(args.tok) else None
     val = np.load("val.npy")
-    reader = Shards(args.block, state["shard"], state["offset"])
+    stop = {"flag": False}                    # Ctrl-C / kill / Colab stop => save a checkpoint and exit
+    reader = Shards(cfg["block"], state["shard"], state["offset"], stop)
     info_path = "shards.json"
     t0, t_log, tok_log = time.time(), time.time(), 0
-    stop = {"flag": False}                    # Ctrl-C / kill / Colab shutdown => save a checkpoint and exit
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *a: stop.__setitem__("flag", True))
+    saved_pos = None
     model.train()
-    step = state["step"]
-    print(f"tokens/step {tps}, total steps {total_steps} ({args.total_tokens/1e9:.2f}B tokens)", flush=True)
+    step = int(state["step"])
 
     def save():
-        info = json.load(open(info_path)) if os.path.exists(info_path) else {}
+        nonlocal saved_pos
+        info = json.loads(read_text(info_path)) if os.path.exists(info_path) else {}
         data = dict(step=step, shard=reader.shard, offset=reader.offset,
                     docs_at_shard_start=info.get(str(reader.shard)))
-        atomic_save({"format": CKPT_FMT, "version": 1, "stage": "pretrain", "cfg": cfg,
-                     "state": model.state_dict(), "opt": opt.state_dict(), "data": data,
-                     "meta": dict(steps=step, tokens_seen=step * tps, total_tokens_plan=args.total_tokens)},
-                    args.ckpt)
-        json.dump(dict(stage="pretrain", cfg=cfg, data=data,            # small sidecar: readable without loading 3 GB
-                       meta=dict(steps=step, tokens_seen=step * tps, total_tokens_plan=args.total_tokens)),
-                  open(args.ckpt + ".json", "w"))
-        print(f"checkpoint saved: step {step}, shard {reader.shard}, offset {reader.offset}, "
-              f"resume prep from doc {data['docs_at_shard_start']} shard {reader.shard}", flush=True)
+        meta = dict(steps=step, tokens_seen=step * tps, total_steps_plan=total_steps,
+                    total_tokens_plan=total_tokens, warmup_steps=warm, size=args.size, stage="pretrain")
+        obj = {"format": CKPT_FMT, "version": 1, "stage": "pretrain", "cfg": cfg,
+               "state": model.state_dict(), "opt": opt.state_dict(), "data": data, "meta": meta}
+        if tok_text:
+            obj["tokenizer"] = tok_text
+        atomic_save(obj, args.ckpt)
+        write_json(args.ckpt + ".json", dict(stage="pretrain", cfg=cfg, data=data, meta=meta))
+        saved_pos = (step, reader.shard, reader.offset)
+        print(f"checkpoint saved: step {step}, shard {reader.shard}, offset {reader.offset} "
+              f"({args.ckpt})", flush=True)
 
-    while step < total_steps and reader.ok and not stop["flag"]:
-        for g in opt.param_groups:
-            g["lr"] = lr_at(step)
-        loss_sum = 0.0
-        for _ in range(args.accum):
-            b = reader.next(args.micro)
-            if b is None:
+    old = {}
+    stop_sigs = [signal.SIGINT, getattr(signal, "SIGTERM", None), getattr(signal, "SIGBREAK", None)]
+    try:
+        for sig in [s for s in stop_sigs if s is not None]:
+            old[sig] = signal.getsignal(sig)
+            signal.signal(sig, lambda *a: stop.__setitem__("flag", True))
+    except ValueError:                          # not the main thread
+        old = {}
+
+    reason = "finished"
+    try:
+        while step < total_steps and not stop["flag"]:
+            for g in opt.param_groups:
+                g["lr"] = lr_at(step)
+            loss_sum, got = 0.0, 0
+            for _ in range(args.accum):
+                b = reader.next(args.micro)
+                if b is None:
+                    break
+                x, y = b[0].to(device), b[1].to(device)
+                with torch.autocast(device_type="cuda" if amp else "cpu", dtype=dtype or torch.bfloat16, enabled=amp):
+                    _, loss = model(x, y)
+                loss = loss / args.accum
+                (scaler.scale(loss) if scaler else loss).backward()
+                loss_sum += loss.item()
+                got += 1
+            if got == 0:
+                reason = "stopped" if stop["flag"] else "no_data"
+                opt.zero_grad(set_to_none=True)
                 break
-            x, y = b[0].to(device), b[1].to(device)
-            with torch.autocast(device_type="cuda" if amp else "cpu", dtype=dtype or torch.bfloat16, enabled=amp):
-                _, loss = model(x, y)
-            loss = loss / args.accum
-            (scaler.scale(loss) if scaler else loss).backward()
-            loss_sum += loss.item()
-        opt_step(opt, scaler, model)
-        step += 1
-        tok_log += tps
-        if step % 20 == 0 or step == 1:
-            dt = time.time() - t_log
-            rate = tok_log / dt
-            eta_h = (total_steps - step) * tps / max(rate, 1) / 3600
-            print(f"step {step}/{total_steps}  loss {loss_sum:.3f}  lr {lr_at(step):.2e}  "
-                  f"{rate:.0f} tok/s  eta {eta_h:.1f}h", flush=True)
-            t_log, tok_log = time.time(), 0
-        if args.bench and step >= args.bench:
-            print(f"BENCH: {rate:.0f} tokens/s on this GPU. 5.5B tokens would take "
-                  f"{5.5e9/rate/3600:.0f} hours.", flush=True)
-            return "bench"
-        if step % 500 == 0:
-            print(f"step {step}  VAL loss {evaluate(model, val, args.block, args.micro, device, dtype, amp):.3f}",
-                  flush=True)
-        if step % args.save_every == 0:
+            if got < args.accum:                # data ended mid-batch: rebalance the gradient
+                for p in model.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(args.accum / got)
+            opt_step(opt, scaler, model)
+            step += 1
+            tok_log += got * args.micro * cfg["block"]
+            if step % 20 == 0 or step == 1 or step == total_steps:
+                rate = tok_log / max(time.time() - t_log, 1e-9)
+                eta_h = (total_steps - step) * tps / max(rate, 1) / 3600
+                print(f"step {step}/{total_steps}  loss {loss_sum * args.accum / got:.3f}  lr {lr_at(step):.2e}  "
+                      f"{rate:.0f} tok/s  eta {eta_h:.1f}h", flush=True)
+                t_log, tok_log = time.time(), 0
+            if args.bench and step >= args.bench:
+                print(f"BENCH: {rate:.0f} tokens/s on this device. {total_steps} steps = {total_tokens/1e9:.2f}B tokens "
+                      f"would take {total_tokens / max(rate, 1) / 3600:.1f} hours.", flush=True)
+                return "bench"
+            if step % 500 == 0 or step == total_steps:
+                print(f"step {step}  VAL loss {evaluate(model, val, cfg['block'], args.micro, device, dtype, amp):.3f}",
+                      flush=True)
+            if step % save_every == 0 or step == total_steps:
+                save()
+            if args.max_hours and (time.time() - t0) > args.max_hours * 3600:
+                print(f"max_hours ({args.max_hours}) reached, saving and stopping (run again to resume)", flush=True)
+                reason = "time"
+                break
+            if got < args.accum:
+                reason = "finished" if step >= total_steps else "no_data"
+                break
+        else:
+            if stop["flag"] and step < total_steps:
+                reason = "stopped"
+        if saved_pos != (step, reader.shard, reader.offset):
             save()
-        if args.max_hours and (time.time() - t0) > args.max_hours * 3600:
-            print("max_hours reached, saving and stopping (resume later with --resume)", flush=True)
-            save()
-            return "time"
-    save()
-    print(f"stopped by signal, checkpoint saved: continue with --resume --ckpt {args.ckpt}" if stop["flag"]
-          else f"training finished. Next: --stage sft, or --stage export --ckpt {args.ckpt}", flush=True)
-    return "stopped" if stop["flag"] else "finished"
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+    if reason == "finished":
+        print(f"training finished at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}", flush=True)
+    elif reason == "stopped":
+        print(f"stopped by signal at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}; run again to continue.",
+              flush=True)
+    elif reason == "time":
+        print(f"stopped after {args.max_hours}h at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}; "
+              f"run again to continue.", flush=True)
+    elif reason == "no_data":
+        print(f"WARNING: data ran out at step {step}/{total_steps}. Checkpoint saved; run again to continue "
+              f"(prep will make more shards).", flush=True)
+    return reason
 
 
 # ----------------------------------------------------------------------------
-# SFT + chat
+# sampling + chat
 # ----------------------------------------------------------------------------
-def penalized_sample(model, ids, device, temp, top_k, rep):
-    x = torch.tensor([ids[-model.block:]], device=device)
-    logits, _ = model(x)
-    l = logits[0, -1].float()
-    recent = torch.tensor(list(set(ids[-64:])), device=device)
-    s = l[recent]
-    l[recent] = torch.where(s > 0, s / rep, s * rep)
+def pick_next(logits, ids, temp=0.7, top_k=40, top_p=0.95, rep=1.1, ban=(PAD,)):
+    """Sample one token id from logits: repetition penalty, banned ids, temperature, top-k, top-p.
+    temp <= 0 means greedy. top_k <= 0 disables top-k; top_p >= 1 (or <= 0) disables nucleus sampling."""
+    l = logits.float().clone()
+    if rep and rep != 1.0 and ids:
+        recent = torch.tensor(sorted(set(ids[-64:])), dtype=torch.long, device=l.device)
+        s = l[recent]
+        l[recent] = torch.where(s > 0, s / rep, s * rep)
+    for b in ban:
+        l[b] = -float("inf")
+    if temp is not None and temp <= 1e-5:
+        return int(torch.argmax(l).item())
     l = l / max(temp, 1e-4)
-    l[PAD] = -float("inf")
-    v, _ = torch.topk(l, top_k)
-    l[l < v[-1]] = -float("inf")
-    return torch.multinomial(F.softmax(l, dim=-1), 1).item()
+    if top_k and 0 < top_k < l.numel():
+        v, _ = torch.topk(l, top_k)
+        l[l < v[-1]] = -float("inf")
+    if top_p and 0 < top_p < 1.0:
+        sp, si = torch.sort(F.softmax(l, dim=-1), descending=True)
+        keep = (torch.cumsum(sp, dim=-1) - sp) < top_p       # smallest token set with mass >= top_p
+        l[si[~keep]] = -float("inf")
+    return int(torch.multinomial(F.softmax(l, dim=-1), 1).item())
 
 
 @torch.no_grad()
-def generate(model, tok, text, device, max_new=160, temp=0.7, top_k=40, rep=1.1, raw=False):
+def generate(model, tok, text, device, max_new=160, temp=0.7, top_k=40, top_p=0.95, rep=1.1, raw=False):
+    """Generate a reply using a preallocated KV cache (fast on CPU too).
+    raw=True continues the prompt as plain text (story mode); otherwise uses <user> ... <bot> chat format."""
     model.eval()
-    ids = tok.encode(text).ids if raw else [USER] + tok.encode(text).ids + [BOT]
-    start = len(ids)
-    for _ in range(max_new):
-        nxt = penalized_sample(model, ids, device, temp, top_k, rep)
+    q = tok.encode(text).ids
+    block = model.block
+    if raw:
+        ids = q[-block:]
+        ban = (PAD,)
+    else:
+        if len(q) > block - 1:
+            q = q[-(block - 1):]
+        ids = [USER] + q + [BOT]
+        ban = (PAD, USER, BOT)
+    w = next(model.parameters())
+    cache = model.make_cache(1, device=w.device, dtype=w.dtype)
+    logits, _ = model(torch.tensor([ids], device=device), cache=cache, pos_offset=0)
+    cur = logits[0, -1]
+    out = []
+    for _ in range(max(0, int(max_new))):
+        nxt = pick_next(cur, ids, temp=temp, top_k=top_k, top_p=top_p, rep=rep, ban=ban)
         if nxt == EOS:
             break
+        out.append(nxt)
         ids.append(nxt)
-    return tok.decode(ids[start:])
+        pos = len(ids) - 1                 # position slot of the token we just appended
+        if pos >= block:                   # context window is full
+            break
+        logits, _ = model(torch.tensor([[nxt]], device=device), cache=cache, pos_offset=pos)
+        cur = logits[0, -1]
+    return tok.decode(out)
 
 
+# ----------------------------------------------------------------------------
+# SFT
+# ----------------------------------------------------------------------------
 def stage_sft(args, device):
     dtype, scaler, amp = amp_setup(device)
     tok = load_tok(args.tok)
+    tok_text = read_text(args.tok)
     ck = load_file(args.ckpt, device, CKPT_FMT)        # a pretrain OR an earlier sft checkpoint
+    ck_meta = ck.get("meta", {})
     cfg = ck["cfg"]
     model = build_model(cfg, device, drop=0.05)
     model.load_state_dict(ck["state"])
+    del ck
     print("story sample:", generate(model, tok, "Once upon a time", device, raw=True, max_new=80), flush=True)
 
     pairs = [] if args.persona_only else load_chat_pairs()[:args.sft_pairs]
@@ -450,23 +620,26 @@ def stage_sft(args, device):
     for q, a in zip(qs, ans):
         p = [USER] + q.ids + [BOT]
         t = a.ids + [EOS]
-        ex.append(((p + t)[:cfg["block"] + 1], ([-100] * len(p) + t)[:cfg["block"] + 1]))
-    val, ex = ex[:128], ex[128:]
-    print(f"sft examples: {len(ex)}", flush=True)
+        ex.append((list((p + t)[:cfg["block"] + 1]), list(([-100] * len(p) + t)[:cfg["block"] + 1])))
+    if len(ex) < 2:
+        raise SystemExit(f"not enough SFT examples ({len(ex)}); raise --persona/--sft_pairs")
+    n_val = min(128, max(1, len(ex) // 5))
+    val, ex = ex[:n_val], ex[n_val:]
+    print(f"sft examples: {len(ex)} (validation: {len(val)})", flush=True)
 
     def batch(src, bs):
-        rows = random.sample(src, bs)
+        rows = random.sample(src, min(bs, len(src)))
         n = max(len(r[0]) for r in rows)
         X = torch.tensor([r[0] + [PAD] * (n - len(r[0])) for r in rows])
         Y = torch.tensor([r[1] + [-100] * (n - len(r[1])) for r in rows])
         return X[:, :-1].to(device), Y[:, 1:].to(device)
 
     opt = make_opt(model, args.sft_lr, device, wd=0.01)
-    warm = 50
+    warm = max(1, min(50, args.sft_steps // 10))
     model.train()
     t0 = time.time()
     for step in range(args.sft_steps):
-        lr = args.sft_lr * min(1.0, (step + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / args.sft_steps)))
+        lr = args.sft_lr * min(1.0, (step + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, args.sft_steps))))
         for g in opt.param_groups:
             g["lr"] = lr
         tot = 0.0
@@ -478,47 +651,139 @@ def stage_sft(args, device):
             (scaler.scale(loss) if scaler else loss).backward()
             tot += loss.item()
         opt_step(opt, scaler, model)
-        if step % 50 == 0 or step == args.sft_steps - 1:
+        if step % 50 == 0 or step == args.sft_steps - 1 or step == 0:
             model.eval()
             with torch.no_grad(), torch.autocast(device_type="cuda" if amp else "cpu", dtype=dtype or torch.bfloat16, enabled=amp):
                 vx, vy = batch(val, min(16, len(val)))
                 _, vl = model(vx, vy)
             model.train()
-            print(f"[sft] step {step}/{args.sft_steps}  train {tot:.3f}  val {vl.item():.3f}  "
+            print(f"[sft] step {step + 1}/{args.sft_steps}  train {tot / max(1, args.accum):.3f}  val {vl.item():.3f}  "
                   f"{time.time()-t0:.0f}s", flush=True)
-    meta = dict(ck.get("meta", {}), sft_steps=args.sft_steps, sft_pairs=len(ex))
+    meta = dict(ck_meta, stage="sft", sft_steps=args.sft_steps, sft_pairs=len(ex))
     out = {"format": CKPT_FMT, "version": 1, "stage": "sft", "cfg": cfg,
-           "state": model.state_dict(), "meta": meta}
+           "state": model.state_dict(), "tokenizer": tok_text, "meta": meta}
     atomic_save(out, args.out_ckpt)
-    export_model(out, args.out_model, args.tok)
+    export_model(out, args.out_model)
     print("\n--- samples ---")
     for q in ["hello", "who are you", "how do you think", "what is the capital of France?",
               "give me three tips for sleeping better", "what is photosynthesis", "i am sad"]:
-        print(f"you> {q}\nVSLM-1> {generate(model, tok, q, device)}\n", flush=True)
-    print(f"saved {args.out_ckpt} (to continue sft later) and {args.out_model} (to run). "
-          f"Keep tok.json too if you plan to resume pretraining.")
+        print(f"you> {q}\nVSLM-1> {generate(model, tok, q, device, max_new=args.max_new, temp=args.temp, top_k=args.top_k, top_p=args.top_p, rep=args.rep)}\n", flush=True)
+    print(f"saved {args.out_ckpt} and {args.out_model} (ready to run).", flush=True)
 
 
-DEFAULT_PROMPTS = ["hello", "who are you", "how do you think", "what is the capital of France?",
-                   "what is photosynthesis", "give me three tips for sleeping better", "i am sad",
-                   "tell me a joke", "what is 7 times 6"]
-
-
+# ----------------------------------------------------------------------------
+# TEST / RUN / EXPORT / INFO
+# ----------------------------------------------------------------------------
 def stage_test(args, device):
-    """Colab cell 3: load a .model and answer prompts (a default set, --prompts 'a||b', or --interactive)."""
+    """Cell 3: load a .model and answer prompts (default set, --prompts 'a||b', or --interactive)."""
+    if not os.path.exists(args.model):
+        raise SystemExit(f"{args.model} not found. Finish training (cell 2) first, or run cell 5 to export "
+                         f"a .model from a .checkpoint.")
     model, tok, m = load_model_file(args.model, device)
-    print(f"loaded {args.model}: ~{count_unique(m['cfg'])/1e6:.0f}M unique params, layers looped "
-          f"x{m['cfg']['loops']}, {m.get('meta', {}).get('tokens_seen', 0)/1e6:.0f}M tokens seen\n", flush=True)
+    meta = m.get("meta", {})
+    kind = "chat-tuned (SFT)" if meta.get("stage") == "sft" or meta.get("sft_steps") else "raw pretrained"
+    print(f"loaded {args.model}: ~{count_unique(m['cfg'])/1e6:.0f}M unique params, layers looped x{m['cfg']['loops']}, "
+          f"{meta.get('tokens_seen', 0)/1e6:.1f}M tokens seen, {kind}", flush=True)
+    print(f"sampling: temperature={args.temp}  top_k={args.top_k}  top_p={args.top_p}  "
+          f"repeat_penalty={args.rep}  max_new={args.max_new}  samples_per_prompt={args.samples}  seed={args.seed}\n",
+          flush=True)
     prompts = [p.strip() for p in args.prompts.split("||") if p.strip()] if args.prompts else DEFAULT_PROMPTS
+    samples = max(1, int(args.samples))
+    kw = dict(max_new=args.max_new, temp=args.temp, top_k=args.top_k, top_p=args.top_p, rep=args.rep)
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
     for q in prompts:
-        print(f"you> {q}\nVSLM-1> {generate(model, tok, q, device, temp=args.temp)}\n", flush=True)
+        print(f"you> {q}")
+        for k in range(samples):
+            t0 = time.time()
+            out = generate(model, tok, q, device, **kw)
+            tag = f" (sample {k + 1}/{samples})" if samples > 1 else ""
+            print(f"VSLM-1>{tag} {out}    [{time.time() - t0:.1f}s]", flush=True)
+        print(flush=True)
     if args.interactive:
-        print("Interactive: type a prompt, empty line to stop.")
+        print("Interactive mode: type a prompt and press Enter. Empty line or /exit to stop.")
         while True:
-            s = input("you> ").strip()
-            if not s or s.lower() in ("quit", "exit"):
+            try:
+                s = input("you> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
                 break
-            print("VSLM-1>", generate(model, tok, s, device, temp=args.temp), flush=True)
+            if not s or s.lower() in ("quit", "exit", "/exit", "/quit"):
+                break
+            print("VSLM-1>", generate(model, tok, s, device, **kw), flush=True)
+
+
+def stage_run(args, device):
+    model, tok, m = load_model_file(args.model, device)
+    print(f"VSLM-1 loaded from {args.model}: ~{count_unique(m['cfg'])/1e6:.0f}M unique params, "
+          f"layers looped x{m['cfg']['loops']}, meta {m.get('meta')}")
+    print("VSLM-1 online. Commands: /temp X  /top_k N  /top_p X  /rep X  /max N  /exit")
+    temp, top_k, top_p, rep, max_new = args.temp, args.top_k, args.top_p, args.rep, args.max_new
+    while True:
+        try:
+            s = input("you> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not s:
+            continue
+        if s.lower() in ("quit", "exit", "/exit", "/quit"):
+            break
+        parts = s.split()
+        cmd = parts[0].lower()
+        if cmd in ("/temp", "/top_k", "/top_p", "/rep", "/max") and len(parts) == 2:
+            try:
+                v = float(parts[1]) if cmd in ("/temp", "/top_p", "/rep") else int(parts[1])
+            except ValueError:
+                print("bad value")
+                continue
+            if cmd == "/temp": temp = v
+            elif cmd == "/top_k": top_k = v
+            elif cmd == "/top_p": top_p = v
+            elif cmd == "/rep": rep = v
+            else: max_new = v
+            print(f"sampling: temperature={temp}  top_k={top_k}  top_p={top_p}  repeat_penalty={rep}  max_new={max_new}")
+            continue
+        print("VSLM-1>", generate(model, tok, s, device, max_new=max_new, temp=temp, top_k=top_k, top_p=top_p, rep=rep),
+              flush=True)
+
+
+def stage_export(args, device):
+    if not os.path.exists(args.ckpt):
+        raise SystemExit(f"{args.ckpt} not found")
+    print(f"loading {args.ckpt} ({os.path.getsize(args.ckpt)/1e6:.0f} MB) ...", flush=True)
+    ck = load_file(args.ckpt, "cpu", CKPT_FMT)
+    export_model(ck, args.out_model, args.tok)
+
+
+def stage_info(args, device):
+    if not os.path.exists(args.file):
+        raise SystemExit(f"{args.file} not found")
+    if os.path.exists(args.file + ".json"):          # checkpoint sidecar: no need to load gigabytes
+        print(f"{args.file} ({os.path.getsize(args.file)/1e6:.0f} MB) sidecar:")
+        print(json.dumps(json.loads(read_text(args.file + ".json")), indent=2))
+        return
+    f = torch.load(args.file, map_location="cpu", weights_only=True)
+    print("format :", f.get("format"), " version:", f.get("version"), " stage:", f.get("stage"))
+    cfg = f.get("cfg", {})
+    print("config :", cfg, f"(~{count_unique(cfg)/1e6:.0f}M unique params)" if cfg else "")
+    print("meta   :", f.get("meta"))
+    print("tokenizer embedded:", "tokenizer" in f)
+    if "data" in f:
+        print("data   :", f["data"])
+    print("size   :", f"{os.path.getsize(args.file)/1e6:.0f} MB")
+
+
+# ----------------------------------------------------------------------------
+# AUTO (Colab cell 2)
+# ----------------------------------------------------------------------------
+def _print_done(P):
+    print(f"\nDONE. Files in {P}:\n"
+          f"  vslm.model            chat-ready, fp16, tokenizer inside  <- download this one\n"
+          f"  vslm.checkpoint       pretraining state (resumable; raise STEPS to train further)\n"
+          f"  vslm_sft.checkpoint   fine-tuned state\n"
+          f"  tok.json, val.npy     tokenizer + validation data (needed to resume pretraining)\n"
+          f"Next: test it with cell 3, or download vslm.model and chat locally with `running engine`.", flush=True)
 
 
 def stage_auto(args, device):
@@ -529,93 +794,142 @@ def stage_auto(args, device):
     import sys
     P = os.path.abspath(args.persist)
     if P.startswith("/content/drive/") and not os.path.isdir("/content/drive/MyDrive"):
-        raise SystemExit("Google Drive is not mounted. Run drive.mount('/content/drive') first (Colab cell 1).")
+        raise SystemExit("Google Drive is not mounted. Run cell 1 first (it mounts Drive), then run cell 2 again.")
     D = os.path.abspath(args.datadir)
     os.makedirs(P, exist_ok=True)
     os.makedirs(D, exist_ok=True)
     script = os.path.abspath(__file__)
+    cwd0 = os.getcwd()
     os.chdir(D)
-    ckpt = os.path.join(P, "vslm.checkpoint")
-    side = ckpt + ".json"
-    for f in glob.glob("shard_*") + ["prep_done.txt", "shards.json", "prep.log"]:   # stale local data: re-prepare
-        if os.path.exists(f):
-            os.remove(f)
+    try:
+        ckpt = os.path.join(P, "vslm.checkpoint")
+        side = ckpt + ".json"
+        sft_ckpt = os.path.join(P, "vslm_sft.checkpoint")
+        marker = os.path.join(P, "sft_done.json")
+        model_path = os.path.join(P, "vslm.model")
+        for f in glob.glob("shard_*") + ["prep_done.txt", "shards.json", "prep.log", "prep_failed.txt",
+                                         "tok.json", "val.npy"]:   # local scratch: always rebuilt from persist
+            if os.path.exists(f):
+                os.remove(f)
 
-    resume = os.path.exists(ckpt)
-    start_doc, start_shard, status = 0, 0, None
-    if resume:
-        if not os.path.exists(side):
-            raise SystemExit(f"{ckpt} exists but {side} is missing, so the data position is unknown. "
-                             f"Delete {ckpt} to start over.")
-        sc = json.load(open(side))
-        start_shard, start_doc = sc["data"]["shard"], sc["data"]["docs_at_shard_start"]
-        if start_doc is None:
-            raise SystemExit("checkpoint has no data position (docs_at_shard_start). Delete it to start over.")
-        for f in ("tok.json", "val.npy"):
-            if not os.path.exists(os.path.join(P, f)):
-                raise SystemExit(f"{f} is missing in {P}; it must stay next to the checkpoint.")
-            shutil.copy(os.path.join(P, f), f)
-        seen = sc["meta"]["tokens_seen"]
-        print(f"RESUMING from {ckpt}: {seen/1e6:.0f}M tokens seen, step {sc['data']['step']}", flush=True)
-        if seen >= args.total_tokens * 0.999:
-            print("Checkpoint already reached --total_tokens (raise it to train further). Going to fine-tune.", flush=True)
-            status = "finished"
-    else:
-        print("NEW RUN (no checkpoint in the persist folder).", flush=True)
-        for f in ("tok.json", "val.npy"):
-            for path in (f, os.path.join(P, f)):
-                if os.path.exists(path):
-                    os.remove(path)
-
-    if status is None:
-        cmd = [sys.executable, script, "--stage", "prep", "--vocab", str(args.vocab),
-               "--dataset", args.dataset, "--dataset_name", args.dataset_name,
-               "--target_tokens", str(args.total_tokens * 1.05), "--shard_tokens", str(args.shard_tokens),
-               "--val_tokens", str(args.val_tokens), "--tok_docs", str(args.tok_docs),
-               "--start_doc", str(start_doc), "--start_shard", str(start_shard)]
-        proc = subprocess.Popen(cmd, stdout=open("prep.log", "a"), stderr=subprocess.STDOUT)
-        try:
-            first = f"shard_{start_shard:04d}.done"
-            while not os.path.exists(first):
-                if proc.poll() is not None:
-                    print(open("prep.log").read()[-3000:])
-                    raise SystemExit("data prep failed, see the log above")
-                time.sleep(10)
+        resume = os.path.exists(ckpt)
+        start_doc, start_shard, status, sc = 0, 0, None, None
+        if resume:
+            if not os.path.exists(side):
+                raise SystemExit(f"{ckpt} exists but {side} is missing, so the data position is unknown. "
+                                 f"Run cell 4 to reset and start over.")
+            sc = json.loads(read_text(side))
+            start_shard, start_doc = sc["data"]["shard"], sc["data"]["docs_at_shard_start"]
+            if start_doc is None:
+                raise SystemExit("checkpoint has no data position (docs_at_shard_start). Run cell 4 to reset.")
             for f in ("tok.json", "val.npy"):
-                shutil.copy(f, os.path.join(P, f))
-            a = argparse.Namespace(**vars(args))
-            a.ckpt, a.resume, a.start_shard, a.tok = ckpt, resume, start_shard, "tok.json"
-            status = stage_train(a, device)
-        finally:
-            proc.terminate()
+                if not os.path.exists(os.path.join(P, f)):
+                    raise SystemExit(f"{f} is missing in {P}; it must stay next to the checkpoint. Run cell 4 to reset.")
+                shutil.copy(os.path.join(P, f), f)
+            seen = int(sc["data"]["step"])
+            target_steps = total_steps_of(args, sc["cfg"]["block"])
+            print(f"RESUMING from {ckpt}: step {seen}, {sc['meta'].get('tokens_seen', 0)/1e6:.1f}M tokens seen, "
+                  f"target {target_steps} steps", flush=True)
+            if seen >= target_steps:
+                print(f"Checkpoint is already at step {seen} (>= STEPS {target_steps}): nothing to train. "
+                      f"Raise STEPS and run this cell again to train further.", flush=True)
+                status = "finished"
+        else:
+            print("NEW RUN (no checkpoint in the persist folder). Cleaning old artifacts there ...", flush=True)
+            for f in ("vslm.checkpoint.json", "vslm_sft.checkpoint", "vslm.model", "vslm_raw.model",
+                      "sft_done.json", "tok.json", "val.npy"):
+                p = os.path.join(P, f)
+                if os.path.exists(p):
+                    os.remove(p)
+
+        if status is None:
+            block = sc["cfg"]["block"] if resume else args.block
+            total_steps = total_steps_of(args, block)
+            tps = args.micro * args.accum * block
+            # enough data for the whole target plus a safety margin of 2 shards
+            target_tokens = int(total_steps * tps * 1.05) + 2 * args.shard_tokens
+            cmd = [sys.executable, script, "--stage", "prep", "--vocab", str(args.vocab),
+                   "--dataset", args.dataset, "--dataset_name", args.dataset_name,
+                   "--target_tokens", str(target_tokens), "--shard_tokens", str(args.shard_tokens),
+                   "--val_tokens", str(args.val_tokens), "--tok_docs", str(args.tok_docs),
+                   "--start_doc", str(start_doc), "--start_shard", str(start_shard)]
+            if args.data_files:
+                cmd += ["--data_files", args.data_files]
+            logf = open("prep.log", "a", encoding="utf-8")
+            proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
             try:
-                proc.wait(timeout=30)
-            except Exception:
-                proc.kill()
-        if device == "cuda":
-            torch.cuda.empty_cache()
+                first = f"shard_{start_shard:04d}.done"
+                last_msg = 0.0
+                while not os.path.exists(first):
+                    if proc.poll() is not None:
+                        logf.flush()
+                        print(read_text("prep.log")[-3000:])
+                        raise SystemExit("data prep failed, see the log above")
+                    if time.time() - last_msg > 15:          # show prep progress while training waits
+                        lines = [l for l in read_text("prep.log").splitlines() if l.strip()]
+                        print(f"[prep] {lines[-1] if lines else 'starting (downloading dataset / training tokenizer) ...'}",
+                              flush=True)
+                        last_msg = time.time()
+                    time.sleep(2)
+                for f in ("tok.json", "val.npy"):
+                    shutil.copy(f, os.path.join(P, f))
+                a = argparse.Namespace(**vars(args))
+                a.ckpt, a.resume, a.start_shard, a.tok = ckpt, resume, start_shard, "tok.json"
+                status = stage_train(a, device)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=30)
+                except Exception:
+                    proc.kill()
+                logf.close()
+            if device == "cuda":
+                torch.cuda.empty_cache()
 
-    tok = os.path.join(P, "tok.json")
-    if status == "stopped":
-        print("Stopped. Run the training cell again to continue; nothing is lost.")
-        return
-    if status == "finished" and args.sft_when != "never" or status == "time" and args.sft_when == "always":
-        s = argparse.Namespace(**vars(args))
-        s.ckpt, s.tok = ckpt, tok
-        s.out_ckpt, s.out_model = os.path.join(P, "vslm_sft.checkpoint"), os.path.join(P, "vslm.model")
-        stage_sft(s, device)
-        print(f"\nDONE. Test it with the test cell. Files in {P}: vslm.model, vslm.checkpoint (pretrain, to continue), "
-              f"vslm_sft.checkpoint.")
-    else:
-        export_model(load_file(ckpt, "cpu", CKPT_FMT), os.path.join(P, "vslm_raw.model"), tok)
-        print(f"\n{'Training finished' if status == 'finished' else 'Session time ran out'}. Everything is saved in "
-              f"{P}. {'Raise --total_tokens and run this cell again to train further.' if status == 'finished' else 'Run this cell again to continue.'} "
-              f"(vslm_raw.model is only the pretrained story model, not chat-tuned. Use --sft_when always to "
-              f"get a chat-tuned vslm.model after every session.)")
+        tok_path = os.path.join(P, "tok.json")
+        if status == "stopped":
+            print("Stopped. Run cell 2 again to continue; nothing is lost.", flush=True)
+            return
+        if status == "no_data":
+            print("Prepared data ran out before STEPS was reached. The checkpoint is saved and resumable: "
+                  "run cell 2 again and prep will continue from there.", flush=True)
+            return
+        if status == "bench":
+            return
+        want_sft = (status == "finished" and args.sft_when != "never") or (status == "time" and args.sft_when == "always")
+        if want_sft:
+            cur_step = int(json.loads(read_text(side))["data"]["step"])
+            done = json.loads(read_text(marker)) if os.path.exists(marker) else None
+            if done and done.get("pretrain_step") == cur_step and os.path.exists(model_path) and os.path.exists(sft_ckpt):
+                print(f"Fine-tuning for step {cur_step} is already done and {model_path} exists: nothing to do.", flush=True)
+                _print_done(P)
+                return
+            s = argparse.Namespace(**vars(args))
+            s.ckpt, s.tok = ckpt, tok_path
+            s.out_ckpt, s.out_model = sft_ckpt, model_path
+            try:
+                stage_sft(s, device)
+            except KeyboardInterrupt:
+                print("\nFine-tuning was interrupted before it finished. Training is already saved: run cell 2 again "
+                      "and only the fine-tuning will rerun.", flush=True)
+                return
+            write_json(marker, {"pretrain_step": cur_step, "sft_steps": args.sft_steps})
+            _print_done(P)
+        else:
+            export_model(load_file(ckpt, "cpu", CKPT_FMT), os.path.join(P, "vslm_raw.model"), tok_path)
+            print(f"\n{'Training finished' if status == 'finished' else 'Session time ran out'}. Everything is saved in "
+                  f"{P}. {'Raise STEPS and run this cell again to train further.' if status == 'finished' else 'Run this cell again to continue.'} "
+                  f"vslm_raw.model is only the pretrained story model, not chat-tuned "
+                  f"(use --sft_when always to fine-tune after every session).", flush=True)
+    finally:
+        os.chdir(cwd0)
 
 
+# ----------------------------------------------------------------------------
+# SELFTEST (offline, tiny model)
+# ----------------------------------------------------------------------------
 def stage_selftest(args, device):
-    """Offline test of train -> resume -> sft -> export -> run on a tiny model, no network. ~1 minute on CPU."""
+    """Offline test of train -> resume -> sft -> export -> reload -> sampling on a tiny model, no network."""
     import shutil
     import tempfile
     from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
@@ -623,6 +937,7 @@ def stage_selftest(args, device):
     os.chdir(tmp)
     try:
         random.seed(0)
+        torch.manual_seed(0)
         texts = []
         for _ in range(4000):
             h, r = make_pair()
@@ -641,44 +956,99 @@ def stage_selftest(args, device):
         for i, s in enumerate(shards):
             np.save(f"shard_{i:04d}.npy", s)
             open(f"shard_{i:04d}.done", "w").close()
-        open("prep_done.txt", "w").write(str(len(shards)))
+        write_json("shards.json", {str(i): i * 500 for i in range(len(shards) + 2)})
+        with open("prep_done.txt", "w", encoding="utf-8") as f:
+            f.write(str(len(shards)))
         print(f"selftest data: {len(allt)} tokens, {len(shards)} shards", flush=True)
 
+        # ---- sampler unit checks
+        lg = torch.tensor([0.0, 3.0, 2.0, 1.0, 0.5])
+        assert pick_next(lg, [], temp=0.0, top_k=0, top_p=1.0, rep=1.0, ban=()) == 1
+        assert pick_next(lg, [1], temp=0.0, top_k=0, top_p=1.0, rep=10.0, ban=()) == 2      # penalty demotes 1
+        assert pick_next(lg, [], temp=1.0, top_k=1, top_p=1.0, rep=1.0, ban=()) == 1        # top_k=1
+        assert pick_next(lg, [], temp=1.0, top_k=0, top_p=0.01, rep=1.0, ban=()) == 1       # tiny nucleus
+        assert pick_next(torch.tensor([9.0, 1.0, 2.0]), [], temp=0.0, top_k=0, top_p=1.0, rep=1.0, ban=(0,)) == 2
+        print("ok: sampler (greedy, repetition penalty, top_k, top_p, banned ids)", flush=True)
+
+        # ---- step-driven training
         b = argparse.Namespace(**vars(args))
         b.size, b.vocab, b.block, b.loops = "tiny", tok.get_vocab_size(), 64, 2
         b.micro, b.accum, b.lr, b.save_every, b.bench, b.max_hours = 4, 2, 1e-3, 10, 0, 0
-        b.total_tokens, b.ckpt, b.resume, b.start_shard, b.tok = 64 * 8 * 30, "t.checkpoint", False, 0, "tok.json"
+        b.steps, b.total_tokens = 30, 0.0          # 30 total steps
+        b.ckpt, b.resume, b.start_shard, b.tok = "t.checkpoint", False, 0, "tok.json"
 
         assert stage_train(b, device) == "finished"
         assert os.path.exists("t.checkpoint") and os.path.exists("t.checkpoint.json")
+        ck = load_file("t.checkpoint", "cpu", CKPT_FMT)
+        assert ck["meta"]["steps"] == 30 and ck["data"]["step"] == 30, ck["meta"]
+        assert ck["meta"]["total_steps_plan"] == 30 and ck["data"]["docs_at_shard_start"] is not None
+        assert ck["meta"]["warmup_steps"] == 3 and "tokenizer" in ck, ck["meta"]
+        del ck
+        print("ok: step-driven training saved a self-contained checkpoint (tokenizer embedded)", flush=True)
         try:
             stage_train(b, device)
             raise AssertionError("training overwrote an existing checkpoint without --resume")
         except SystemExit:
             print("ok: refuses to overwrite an existing checkpoint", flush=True)
-        b.resume, b.total_tokens = True, 64 * 8 * 60
+        b.resume, b.steps = True, 60
         assert stage_train(b, device) == "finished"
-        ck = load_file("t.checkpoint", device, CKPT_FMT)
+        ck = load_file("t.checkpoint", "cpu", CKPT_FMT)
         assert ck["meta"]["steps"] == 60 and ck["data"]["step"] == 60, ck["meta"]
-        print("ok: resume continued from step 30 to step 60", flush=True)
+        assert ck["meta"]["warmup_steps"] == 3, ck["meta"]      # warmup kept from the first run
         del ck
+        print("ok: resume continued from step 30 to step 60 (same warmup)", flush=True)
 
+        # ---- sft
         s = argparse.Namespace(**vars(b))
         s.ckpt, s.persona_only, s.sft_steps, s.sft_pairs, s.persona = "t.checkpoint", True, 10, 0, 400
         s.micro, s.accum, s.out_ckpt, s.out_model = 4, 1, "t_sft.checkpoint", "t.model"
+        s.temp, s.top_k, s.top_p, s.rep, s.max_new = 0.7, 40, 0.95, 1.1, 40
         stage_sft(s, device)
 
+        # ---- export must work without tok.json (embedded in the checkpoint)
+        os.rename("tok.json", "tok_hidden.json")
+        e = argparse.Namespace(**vars(args))
+        e.ckpt, e.out_model, e.tok = "t_sft.checkpoint", "t_exported.model", "does_not_exist.json"
+        stage_export(e, device)
+        e.ckpt, e.out_model = "t.checkpoint", "t_raw.model"
+        stage_export(e, device)
+        assert os.path.exists("t_exported.model") and os.path.exists("t_raw.model")
+        print("ok: export works from the checkpoint alone (embedded tokenizer)", flush=True)
+
+        # ---- reload, compare with the checkpoint, verify the KV cache against plain forward
         model, tk, m = load_model_file("t.model", device)
         assert m["cfg"]["loops"] == 2 and model.loops == 2
-        out = generate(model, tk, "hello", device, max_new=20)
-        assert isinstance(out, str)
         ref = build_model(m["cfg"], device)
         ref.load_state_dict(load_file("t_sft.checkpoint", device, CKPT_FMT)["state"])
         ref.eval()
         x = torch.tensor([[USER, 5, 6, 7, BOT]], device=device)
         with torch.no_grad():
-            assert torch.allclose(model(x)[0], ref(x)[0], atol=0.3), ".model and .checkpoint disagree"
-        print("ok: .model matches its .checkpoint; reply:", repr(out[:60]), flush=True)
+            diff = (model(x)[0] - ref(x)[0]).abs().max().item()
+        assert diff < 0.05, f".model and .checkpoint disagree (max diff {diff})"
+        print(f"ok: .model matches its .checkpoint (fp16 max logit diff {diff:.4f})", flush=True)
+
+        q = "hello"
+        ids = [USER] + tk.encode(q).ids + [BOT]
+        want = []
+        with torch.no_grad():
+            for _ in range(12):
+                logits, _ = model(torch.tensor([ids], device=device))
+                l = logits[0, -1].clone()
+                l[[PAD, USER, BOT]] = -float("inf")
+                nxt = int(torch.argmax(l).item())
+                if nxt == EOS:
+                    break
+                want.append(nxt)
+                ids.append(nxt)
+        got = generate(model, tk, q, device, max_new=12, temp=0.0, rep=1.0)
+        assert got == tk.decode(want), (got, tk.decode(want))
+        print("ok: KV-cache generation matches plain forward (greedy)", flush=True)
+
+        t = argparse.Namespace(**vars(args))
+        t.model, t.prompts, t.interactive, t.samples = "t.model", "hello||who are you", False, 2
+        t.temp, t.top_k, t.top_p, t.rep, t.max_new = 0.8, 30, 0.9, 1.1, 20
+        stage_test(t, device)
+        print("ok: test stage answered prompts with sampling", flush=True)
         a = argparse.Namespace(**vars(args))
         a.file = "t.model"
         stage_info(a, device)
@@ -688,39 +1058,11 @@ def stage_selftest(args, device):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def stage_export(args, device):
-    ck = load_file(args.ckpt, device, CKPT_FMT)
-    export_model(ck, args.out_model, args.tok)
-
-
-def stage_info(args, device):
-    if os.path.exists(args.file + ".json"):          # checkpoint sidecar: no need to load gigabytes
-        print(f"{args.file} ({os.path.getsize(args.file)/1e6:.0f} MB) sidecar:", json.load(open(args.file + ".json")))
-        return
-    f = torch.load(args.file, map_location="cpu", weights_only=True)
-    print("format :", f.get("format"), " version:", f.get("version"), " stage:", f.get("stage"))
-    cfg = f.get("cfg", {})
-    print("config :", cfg, f"(~{count_unique(cfg)/1e6:.0f}M unique params)" if cfg else "")
-    print("meta   :", f.get("meta"))
-    if "data" in f:
-        print("data   :", f["data"])
-    print("size   :", f"{os.path.getsize(args.file)/1e6:.0f} MB")
-
-
-def stage_run(args, device):
-    model, tok, m = load_model_file(args.model, device)
-    print(f"VSLM-1 loaded from {args.model}: ~{count_unique(m['cfg'])/1e6:.0f}M unique params, "
-          f"layers looped x{m['cfg']['loops']}, meta {m.get('meta')}")
-    print("VSLM-1 online. Type quit to stop.")
-    while True:
-        s = input("you> ").strip()
-        if s.lower() in ("quit", "exit"):
-            break
-        print("VSLM-1>", generate(model, tok, s, device))
-
-
+# ----------------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="VSLM-1 engine (looped transformer, train on Colab, run anywhere)")
     ap.add_argument("--stage", choices=["auto", "prep", "train", "sft", "export", "test", "run", "info", "selftest"],
                     required=True)
     ap.add_argument("--persist", default="/content/drive/MyDrive/vslm",
@@ -731,11 +1073,17 @@ def main():
     ap.add_argument("--persona_only", action="store_true", help="sft: skip the HuggingFace Q&A data (offline test)")
     ap.add_argument("--prompts", default="", help="test: prompts separated by ||")
     ap.add_argument("--interactive", action="store_true", help="test: then keep asking for prompts")
-    ap.add_argument("--temp", type=float, default=0.7)
-    ap.add_argument("--tok", default="tok.json", help="tokenizer file (embedded into .model on export)")
+    # sampling / chat
+    ap.add_argument("--temp", type=float, default=0.7, help="sampling temperature (0 = greedy)")
+    ap.add_argument("--top_k", type=int, default=40, help="top-k sampling (0 = off)")
+    ap.add_argument("--top_p", type=float, default=0.95, help="nucleus sampling (1 = off)")
+    ap.add_argument("--rep", type=float, default=1.1, help="repetition penalty (1 = off)")
+    ap.add_argument("--max_new", type=int, default=160, help="max new tokens per reply")
+    ap.add_argument("--samples", type=int, default=1, help="test: how many answers to show per prompt")
+    ap.add_argument("--tok", default="tok.json", help="tokenizer file (embedded into .checkpoint/.model)")
     ap.add_argument("--out_ckpt", default="vslm_sft.checkpoint", help="sft: where the sft checkpoint goes")
     ap.add_argument("--out_model", default="vslm.model", help="sft/export: the .model file to write")
-    ap.add_argument("--model", default="vslm.model", help="run: the .model file to chat with")
+    ap.add_argument("--model", default="vslm.model", help="run/test: the .model file")
     ap.add_argument("--file", default="vslm.checkpoint", help="info: a .checkpoint or .model file")
     ap.add_argument("--size", choices=list(SIZES), default="250m")
     ap.add_argument("--loops", type=int, default=2, help="times the layers are reused (keep 2)")
@@ -744,6 +1092,7 @@ def main():
     # data
     ap.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
     ap.add_argument("--dataset_name", default="sample-10BT")
+    ap.add_argument("--data_files", default="", help="prep: optional local dataset files (e.g. with --dataset json)")
     ap.add_argument("--target_tokens", type=float, default=5.5e9, help="prep stops after this many tokens")
     ap.add_argument("--shard_tokens", type=int, default=50_000_000)
     ap.add_argument("--val_tokens", type=int, default=300_000)
@@ -752,14 +1101,17 @@ def main():
     ap.add_argument("--start_doc", type=int, default=0, help="prep: resume the stream at this doc")
     ap.add_argument("--start_shard", type=int, default=0)
     # train
-    ap.add_argument("--total_tokens", type=float, default=5.5e9, help="LR schedule length; set what you can afford")
+    ap.add_argument("--steps", type=int, default=0,
+                    help="train: TOTAL optimizer steps (0 = derive from --total_tokens). Resume-safe; raise to continue.")
+    ap.add_argument("--total_tokens", type=float, default=5.5e9,
+                    help="train: token budget when --steps is 0 (or LR schedule length)")
     ap.add_argument("--micro", type=int, default=4, help="micro-batch (raise on A100/H100)")
     ap.add_argument("--accum", type=int, default=32, help="grad accumulation; tokens/step = micro*accum*block")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--ckpt", default="vslm.checkpoint", help="train: save path (and resume source); sft/export: input")
     ap.add_argument("--resume", action="store_true", help="continue training from --ckpt")
-    ap.add_argument("--save_every", type=int, default=300)
-    ap.add_argument("--max_hours", type=float, default=0)
+    ap.add_argument("--save_every", type=int, default=300, help="train: autosave .checkpoint every N steps")
+    ap.add_argument("--max_hours", type=float, default=0, help="train: save & stop after this many hours (0 = off)")
     ap.add_argument("--bench", type=int, default=0, help="run N steps, print tokens/s, exit")
     # sft
     ap.add_argument("--sft_steps", type=int, default=2500)
@@ -772,11 +1124,12 @@ def main():
     torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("device", device, flush=True)
-    {"prep": lambda: stage_prep(args), "train": lambda: stage_train(args, device),
-     "sft": lambda: stage_sft(args, device), "export": lambda: stage_export(args, device),
-     "run": lambda: stage_run(args, device), "info": lambda: stage_info(args, device),
-     "auto": lambda: stage_auto(args, device), "test": lambda: stage_test(args, device),
-     "selftest": lambda: stage_selftest(args, device)}[args.stage]()
+    stages = {"prep": lambda: stage_prep(args), "train": lambda: stage_train(args, device),
+              "sft": lambda: stage_sft(args, device), "export": lambda: stage_export(args, device),
+              "run": lambda: stage_run(args, device), "info": lambda: stage_info(args, device),
+              "auto": lambda: stage_auto(args, device), "test": lambda: stage_test(args, device),
+              "selftest": lambda: stage_selftest(args, device)}
+    stages[args.stage]()
 
 
 if __name__ == "__main__":

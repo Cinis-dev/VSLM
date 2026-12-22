@@ -1,0 +1,418 @@
+# VSLM-1 - Step-by-step instructions (Google Colab + local chat)
+
+This file walks you through everything from zero to chatting with your model on your own computer.
+Every cell below is a plain Python cell: copy the whole cell into a Colab code cell and run it.
+
+## Open Colab
+
+**Option A - the ready notebook** (contains all 5 cells already):
+
+**https://colab.research.google.com/github/Cinis-dev/VSLM/blob/main/VSLM_Colab.ipynb**
+
+**Option B - start from a blank notebook and paste the cells from this file:**
+
+**https://colab.research.google.com/#create=true**
+
+> If the notebook link shows 404, the notebook is not on `main` yet - use Option B, or open
+> `VSLM_Colab.ipynb` from the branch on GitHub.
+
+**Set the GPU:** in Colab menu `Runtime` -> `Change runtime type` -> Hardware accelerator **T4 GPU** ->
+`Save`.
+
+## The order to run the cells
+
+| Step | Cell | What it does | When |
+|---|---|---|---|
+| 1 | **Cell 1** | Mount Google Drive, download/update the code in `/content/vslm`, install libraries | Start of every session |
+| 2 | **Cell 2** | Train (edit `STEPS` only). Autosaves `.checkpoint` to Drive; when `STEPS` is reached, fine-tunes and writes `vslm.model` | Every training session |
+| 3 | **Cell 5** | Convert a `.checkpoint` into a `.model` file | Only if you stopped early or want to export by hand |
+| 4 | **Cell 3** | Test prompts + sampling settings | After `vslm.model` exists |
+| 5 | **Cell 4** | Full reset: deletes code, scratch data and Drive artifacts (cells stay) | Only when you want to start completely over |
+
+So the normal flow is **1 -> 2 -> 5 (optional) -> 3**, and **4 only to start over** (then Cell 1 again).
+Everything that must survive lives on Google Drive in `/content/drive/MyDrive/vslm/`.
+
+---
+
+## Step 1 - Cell 1: download / update the code
+
+Copy-paste this cell and run it. Do this at the start of every Colab session.
+
+<!-- CELL1:START -->
+```python
+# =============================================================================
+# CELL 1 - DOWNLOAD / UPDATE THE CODE   (run this first, every session)
+# =============================================================================
+REPO_URL = "https://github.com/Cinis-dev/VSLM.git"   # <- your repository
+CONTENT = "/content"
+REPO_DIR = f"{CONTENT}/vslm"
+DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
+
+import os
+import subprocess
+import sys
+
+# 1) Mount Google Drive (checkpoints and .model files live in DRIVE_DIR)
+try:
+    from google.colab import drive
+    drive.mount("/content/drive")
+except ImportError:
+    print("Not running in Colab: skipping Google Drive mount.")
+
+# 2) Download the newest code (or update the existing copy)
+if os.path.isdir(os.path.join(REPO_DIR, ".git")):
+    print("Updating existing checkout in", REPO_DIR, "...")
+    subprocess.run(["git", "-C", REPO_DIR, "fetch", "--depth", "1", "origin", "main"], check=True)
+    subprocess.run(["git", "-C", REPO_DIR, "reset", "--hard", "FETCH_HEAD"], check=True)
+else:
+    print("Cloning", REPO_URL, "...")
+    subprocess.run(["git", "clone", "--depth", "1", "--branch", "main", REPO_URL, REPO_DIR], check=True)
+
+# 3) Install the two extra libraries the engine needs (torch is already on Colab)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets"], check=True)
+
+os.chdir(REPO_DIR)
+commit = subprocess.check_output(["git", "-C", REPO_DIR, "log", "-1", "--oneline"], text=True).strip()
+print("Code ready in", REPO_DIR, "| latest commit:", commit)
+```
+<!-- CELL1:END -->
+
+What you should see: a Google Drive authorization prompt the first time (allow it), then `Cloning ...`
+(first time) or `Updating existing checkout in /content/vslm ...` (later), and finally something like:
+
+```
+Code ready in /content/vslm | latest commit: 1234567 ...
+```
+
+---
+
+## Step 2 - Cell 2: train
+
+Copy-paste this cell. **The only line you normally change is `STEPS`** (total training steps).
+
+<!-- CELL2:START -->
+```python
+# =============================================================================
+# CELL 2 - TRAIN   (change STEPS below, then run this cell)
+# =============================================================================
+STEPS = 1000          # <-- CHANGE ME: total training steps. Resumable: raise it later to train longer.
+#                        Rough T4 speed: about 16 s per step (65536 tokens) -> 1000 steps ~ 4.5 h.
+#                        Saved progress is kept on Drive, so you can split it over many Colab sessions.
+
+SAVE_EVERY = 100      # auto-save the .checkpoint to Google Drive every N steps
+MAX_HOURS = 0         # 0 = no time limit; e.g. 10 = save & stop cleanly after 10 hours
+SIZE = "250m"         # "250m" (default) | "100m" (faster) | "tiny" (smoke test only)
+SFT_WHEN = "finished" # "finished" = fine-tune + write vslm.model when STEPS is reached | "never" = raw only
+
+CONTENT = "/content"
+REPO_DIR = f"{CONTENT}/vslm"
+SCRATCH_DIR = f"{CONTENT}/vslm_data"
+DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
+
+import os
+import signal
+import subprocess
+import sys
+
+os.chdir(REPO_DIR)
+cmd = [sys.executable, "vslm_engine.py", "--stage", "auto",
+       "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
+       "--size", SIZE, "--steps", str(STEPS), "--save_every", str(SAVE_EVERY),
+       "--max_hours", str(MAX_HOURS), "--sft_when", SFT_WHEN]
+print("Running:", " ".join(cmd), "\n", flush=True)
+proc = subprocess.Popen(cmd)
+try:
+    rc = proc.wait()
+except KeyboardInterrupt:
+    print("\nStop pressed: asking the trainer to save its .checkpoint ...", flush=True)
+    proc.send_signal(signal.SIGINT)
+    try:
+        rc = proc.wait(timeout=600)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+if rc != 0:
+    print(f"\nTraining process exited with code {rc}. Scroll up for the error.")
+```
+<!-- CELL2:END -->
+
+What happens next (keep the tab open - Colab stops idle or closed sessions):
+
+1. If there is no checkpoint on Drive yet, it prints `NEW RUN` and starts data preparation in the
+   background (streaming FineWeb-Edu, training the tokenizer on the first documents, writing token
+   shards). Lines starting with `[prep]` show progress while training waits for the first shard.
+2. Training prints every 20 steps, for example
+   `step 20/1000  loss 6.123  lr 1.20e-05  3950 tok/s  eta 4.4h`, and `VAL loss` every 500 steps.
+3. Every `SAVE_EVERY` steps (and when you press Stop, hit `MAX_HOURS`, or finish) it prints
+   `checkpoint saved: step ...` - that is the `.checkpoint` written to Google Drive.
+4. When step `STEPS` is reached it prints `training finished`, runs the fine-tuning (SFT) step
+   (`[sft] step ...`), writes `vslm.model` and prints `DONE. Files in ...` with a summary.
+
+Re-running Cell 2 later:
+
+- **Checkpoint already at `STEPS` and fine-tuning done:** prints `nothing to do` and exits.
+- **You raised `STEPS`** (e.g. from 1000 to 1500): prints `RESUMING from ...`, continues from the saved
+  step and trains up to the new `STEPS`, then fine-tunes again and overwrites `vslm.model`.
+- **You stopped early / the session died:** just run Cell 1 and Cell 2 again in a new session. It
+  continues from the last saved checkpoint. You lose at most the work since the last save.
+- **You want to stop cleanly:** press the cell's Stop button (it asks the trainer to save first), or
+  set `MAX_HOURS = 10` before running so it saves and stops by itself before the Colab time limit.
+
+Optional settings (leave the defaults unless you need them):
+
+- `SIZE = "tiny"` with `STEPS = 20` - quick end-to-end smoke test (gibberish output, checks the
+  pipeline). Use `SIZE = "100m"` for faster real training, `"250m"` is the real model.
+- `SFT_WHEN = "always"` - fine-tune at the end of every session (costs extra time each session);
+  `"never"` - skip fine-tuning, only `vslm_raw.model` is written.
+- `SAVE_EVERY` / `MAX_HOURS` - how often to autosave and when to stop cleanly.
+
+Rough T4 timing: about 16 seconds per step for the 250M model -> 1000 steps about 4.5 hours; the
+fine-tuning about 30 minutes. Watch the `tok/s` and `eta` in the log for your actual run.
+
+---
+
+## Step 3 - Cell 5: make a `.model` file from a `.checkpoint` (optional)
+
+Cell 2 already writes `vslm.model` when it finishes. Run Cell 5 when:
+
+- you stopped training early and want to test the current state, or
+- you changed `SFT_WHEN = "never"` and want a `.model` from the raw checkpoint, or
+- you want to export a specific checkpoint yourself.
+
+<!-- CELL5:START -->
+```python
+# =============================================================================
+# CELL 5 - MAKE A .model FILE FROM A .checkpoint FILE
+# =============================================================================
+CKPT_FILE = "auto"   # "auto" = vslm_sft.checkpoint if it exists (chat-tuned), else vslm.checkpoint (raw)
+OUT_FILE = "auto"    # "auto" = vslm.model for the chat-tuned checkpoint, vslm_raw.model for the raw one
+                     # (you can also put a file name like "my_model.model")
+
+CONTENT = "/content"
+REPO_DIR = f"{CONTENT}/vslm"
+DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
+
+import os
+import subprocess
+import sys
+
+os.chdir(REPO_DIR)
+sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.checkpoint")
+raw_ckpt = os.path.join(DRIVE_DIR, "vslm.checkpoint")
+
+if CKPT_FILE == "auto":
+    if os.path.exists(sft_ckpt):
+        ckpt, out = sft_ckpt, os.path.join(DRIVE_DIR, "vslm.model")
+    elif os.path.exists(raw_ckpt):
+        ckpt, out = raw_ckpt, os.path.join(DRIVE_DIR, "vslm_raw.model")
+        print("NOTE: no vslm_sft.checkpoint yet, so this exports the RAW pretrained checkpoint (not")
+        print("      chat-tuned). Saved as vslm_raw.model. Let cell 2 finish to get chat-tuned vslm.model.\n")
+    else:
+        ckpt = None
+        print(f"No checkpoint found in {DRIVE_DIR}. Run cell 2 (training) first.")
+else:
+    ckpt = CKPT_FILE if os.path.isabs(CKPT_FILE) else os.path.join(DRIVE_DIR, CKPT_FILE)
+    if OUT_FILE == "auto":
+        out = os.path.join(DRIVE_DIR, "vslm.model" if "sft" in os.path.basename(ckpt) else "vslm_raw.model")
+    else:
+        out = OUT_FILE if os.path.isabs(OUT_FILE) else os.path.join(DRIVE_DIR, OUT_FILE)
+
+if ckpt is not None:
+    if not os.path.exists(ckpt):
+        print("Checkpoint not found:", ckpt, "- run cell 2 first, or check CKPT_FILE.")
+    else:
+        cmd = [sys.executable, "vslm_engine.py", "--stage", "export", "--ckpt", ckpt, "--out_model", out,
+               "--tok", os.path.join(DRIVE_DIR, "tok.json")]  # only used for old checkpoints without embedded tokenizer
+        print("Converting", ckpt, "->", out, "\n", flush=True)
+        rc = subprocess.call(cmd)
+        if rc == 0:
+            print(f"\nDone: {out} ({os.path.getsize(out) / 1e6:.0f} MB).")
+            print("Download it from Google Drive and open it with the `running engine` chat app.")
+        else:
+            print("\nExport failed. Did you run cell 1 (downloads the code and mounts Drive)?")
+```
+<!-- CELL5:END -->
+
+With the defaults (`CKPT_FILE = "auto"`, `OUT_FILE = "auto"`):
+
+- `vslm_sft.checkpoint` exists -> writes `MyDrive/vslm/vslm.model` (chat-tuned).
+- only `vslm.checkpoint` exists -> writes `MyDrive/vslm/vslm_raw.model` and tells you it is the raw
+  model, not chat-tuned.
+
+You should see `Converting ... -> ...`, then `exported ... (XXX MB, fp16, tokenizer embedded)` and
+`Done: ...`.
+
+---
+
+## Step 4 - Cell 3: test prompts and sampling
+
+Copy-paste and run. It loads `/content/drive/MyDrive/vslm/vslm.model` and answers every prompt in
+`PROMPTS` with `SAMPLES_PER_PROMPT` different samples each.
+
+<!-- CELL3:START -->
+```python
+# =============================================================================
+# CELL 3 - TEST THE MODEL: multiple prompts + sampling
+# =============================================================================
+PROMPTS = [
+    "hello",
+    "who are you",
+    "how do you think",
+    "what is the capital of France?",
+    "what is photosynthesis",
+    "give me three tips for sleeping better",
+    "i am sad",
+    "tell me a joke",
+    "what is 7 times 6",
+]
+TEMPERATURE = 0.7        # 0 = greedy (always the most likely token); 0.7 = balanced; 1.0+ = wilder
+TOP_K = 40               # sample only from the K most likely tokens (0 = off)
+TOP_P = 0.95             # nucleus: keep the most likely tokens whose total probability reaches TOP_P (1 = off)
+REPEAT_PENALTY = 1.1     # > 1 discourages repeating recent tokens (1 = off)
+MAX_NEW_TOKENS = 160     # maximum length of one answer
+SAMPLES_PER_PROMPT = 2   # how many different answers to show for every prompt
+SEED = 1337              # seed for repeatable sampling; change it for different answers
+INTERACTIVE = False      # True = after the prompts, keep typing your own questions
+MODEL_FILE = "vslm.model"  # file inside DRIVE_DIR (or an absolute path)
+
+CONTENT = "/content"
+REPO_DIR = f"{CONTENT}/vslm"
+DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
+
+import os
+import subprocess
+import sys
+
+os.chdir(REPO_DIR)
+model_path = MODEL_FILE if os.path.isabs(MODEL_FILE) else os.path.join(DRIVE_DIR, MODEL_FILE)
+cmd = [sys.executable, "vslm_engine.py", "--stage", "test", "--model", model_path,
+       "--prompts", "||".join(PROMPTS),
+       "--temp", str(TEMPERATURE), "--top_k", str(TOP_K), "--top_p", str(TOP_P),
+       "--rep", str(REPEAT_PENALTY), "--max_new", str(MAX_NEW_TOKENS),
+       "--samples", str(SAMPLES_PER_PROMPT), "--seed", str(SEED)]
+if INTERACTIVE:
+    cmd.append("--interactive")
+print("Testing", model_path, "\n", flush=True)
+rc = subprocess.call(cmd)
+if rc != 0:
+    print("\nTest failed. Did you run cell 1 (mounts Drive and downloads the code) and cell 2 until it finished?")
+    print("If training is not finished yet, cell 5 can export a .model from the current .checkpoint.")
+```
+<!-- CELL3:END -->
+
+What the sampling settings do (edit them at the top of the cell):
+
+- `TEMPERATURE`: `0` = greedy (always the most likely token, deterministic). `0.7` = balanced default.
+  `1.0`+ = more random/wilder.
+- `TOP_K`: only draw from the K most likely next tokens (`0` disables).
+- `TOP_P`: nucleus sampling - keep the most likely tokens until their probabilities add up to `TOP_P`
+  (`1` disables).
+- `REPEAT_PENALTY`: values above 1 push down tokens that already appeared recently (`1` disables).
+- `MAX_NEW_TOKENS`: maximum answer length.
+- `SEED`: same seed + same settings = same answers; change it or change the temperature for variety.
+- `INTERACTIVE = True`: after the prompt list, keep typing your own questions.
+- `MODEL_FILE`: set `"vslm_raw.model"` to test the raw pretrained model instead.
+
+Each answer is printed as `VSLM-1> ... [seconds]`. If the file is missing, the cell reminds you to
+finish Cell 2 or run Cell 5 first.
+
+---
+
+## Step 5 - Chat on your own computer with `running engine`
+
+1. In Google Drive open `MyDrive/vslm/` and download **`vslm.model`** (about 0.5 GB).
+2. Put it in any folder on your computer, e.g. `C:\Users\You\vslm_model\`.
+3. Open the `running engine` folder from this repository:
+   - **Windows:** double-click `run_chat.bat` (installs `torch` and `tokenizers` if they are missing).
+   - **Any system / terminal:** `cd "running engine"` then `python chat.py` (or `./run_chat.sh`).
+4. When it asks `Model folder or .model file:` type or drag-and-drop the folder that contains the
+   `.model` file (or the file path itself) and press Enter. If the folder has several `.model` files
+   it lets you choose one.
+5. Type a message after `you>` and press Enter. Inside the chat you can change sampling live with
+   `/temp 0.7`, `/top_k 40`, `/top_p 0.95`, `/rep 1.1`, `/max 160`, `/seed 42`, see `/settings` or
+   `/stats`, list `/help`, and leave with `/exit`.
+
+Details and requirements (Python 3.10+, `torch`, `tokenizers`; CPU is enough): see
+`running engine/README.md`.
+
+---
+
+## Starting over - Cell 4: full reset
+
+Run this only when you want to erase everything and start from zero.
+
+<!-- CELL4:START -->
+```python
+# =============================================================================
+# CELL 4 - FULL RESET   (deletes EVERYTHING this project created, the cells stay)
+# =============================================================================
+# After this cell: run cell 1 again -> fresh code, cell 2 -> training from zero.
+# WARNING: with KEEP_DRIVE=False this also deletes your checkpoint and .model on Google Drive!
+KEEP_DRIVE = False       # False = delete the Drive folder too (complete fresh start)
+                         # True  = keep Drive (checkpoint + model), delete only the Colab machine's files
+
+CONTENT = "/content"
+REPO_DIR = f"{CONTENT}/vslm"          # downloaded code
+SCRATCH_DIR = f"{CONTENT}/vslm_data"  # token shards, tokenizer, validation data
+DRIVE_DIRS = [f"{CONTENT}/drive/MyDrive/vslm", f"{CONTENT}/drive/MyDrive/vslm_test"]
+
+import os
+import shutil
+
+
+def _force_remove(func, path, _exc):
+    try:                       # read-only files (e.g. .git objects on Windows): make writable and retry
+        os.chmod(path, 0o777)
+        func(path)
+    except OSError:
+        pass
+
+
+def wipe(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        try:
+            shutil.rmtree(path, onexc=_force_remove)
+        except TypeError:      # Python < 3.12
+            shutil.rmtree(path, onerror=_force_remove)
+        print("deleted:" if not os.path.exists(path) else "could not fully delete:", path)
+    elif os.path.exists(path):
+        os.remove(path)
+        print("deleted:", path)
+    else:
+        print("already gone:", path)
+
+
+for p in (REPO_DIR, SCRATCH_DIR):
+    wipe(p)
+if KEEP_DRIVE:
+    print("KEEP_DRIVE=True: kept", ", ".join(DRIVE_DIRS))
+else:
+    for p in DRIVE_DIRS:
+        wipe(p)
+
+print("\nReset done. The notebook cells are untouched.")
+print("Run cell 1 to download the newest code and start again.")
+```
+<!-- CELL4:END -->
+
+- It deletes `/content/vslm` (code), `/content/vslm_data` (token shards, tokenizer copy, validation
+  data) and - unless `KEEP_DRIVE = True` - `MyDrive/vslm` (checkpoint, fine-tuned checkpoint, model)
+  and `MyDrive/vslm_test`.
+- The notebook cells are Python code in the notebook, so they stay untouched.
+- After Cell 4, run **Cell 1** (fresh download of the code), then **Cell 2** (training from zero).
+- With `KEEP_DRIVE = True` your checkpoint and `vslm.model` on Drive stay safe and Cell 2 resumes from
+  them after the fresh Cell 1.
+- **Careful:** `KEEP_DRIVE = False` permanently deletes your trained model on Drive. Download
+  `vslm.model` first if you want to keep it.
+
+---
+
+## Quick checklist
+
+- [ ] Colab runtime is set to T4 GPU.
+- [ ] Ran Cell 1 (`Code ready in /content/vslm`).
+- [ ] Set `STEPS` in Cell 2 and ran it until `DONE` (or stopped and it saved a checkpoint).
+- [ ] `vslm.model` exists in `MyDrive/vslm/` (Cell 2 wrote it, or Cell 5 exported it).
+- [ ] Ran Cell 3 and got answers.
+- [ ] Downloaded `vslm.model`, started `running engine`, pointed it at the folder and chatted.
+- [ ] Use Cell 4 only if you want a complete fresh start (then Cell 1 again).

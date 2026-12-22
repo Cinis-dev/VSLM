@@ -1,5 +1,11 @@
 # PLAN.md - Train VSLM-1 on a Colab T4
 
+> **OUTDATED - kept for history only.** This document describes the first prototype (`vslm1.py`, a
+> character-level model trained on synthetic text). It is not the current workflow. The current model
+> and workflow are described in [`README.md`](README.md) and [`INSTRUCTIONS.md`](INSTRUCTIONS.md), and
+> the engine is `vslm_engine.py` (`--stage auto`). The "no llama.cpp/GGUF/HuggingFace transformers,
+> keep layers looped" rules still apply.
+
 You are an AI agent. Follow these steps in order. The Colab CLI (`colab`) is available.
 
 ## What VSLM-1 is

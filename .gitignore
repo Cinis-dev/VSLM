@@ -5,8 +5,12 @@
 *.npy
 shard_*
 prep_done.txt
+prep_failed.txt
 shards.json
+sft_done.json
 tok.json
+vslm_data/
+*.tmp
 *.log
 __pycache__/
 *.pyc

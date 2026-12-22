@@ -291,12 +291,23 @@ class Block(nn.Module):
         self.drop = nn.Dropout(drop)
         self.p = drop
 
-    def forward(self, x):
+    def forward(self, x, cache=None, pos=0):
+        """x: [B, T, C]. With cache=[k_buf, v_buf] (preallocated [B, h, block, hd]) only the
+        rows cache[:, :, pos:pos+T] are written and attention sees positions 0..pos+T-1.
+        Incremental use is T == 1; T > 1 is only valid as a full prefill starting at pos == 0."""
         B, T, C = x.shape
         q, k, v = self.qkv(self.ln1(x)).split(C, dim=2)
         q, k, v = [t.view(B, T, self.h, C // self.h).transpose(1, 2) for t in (q, k, v)]
+        if cache is not None:
+            cache[0][:, :, pos:pos + T] = k
+            cache[1][:, :, pos:pos + T] = v
+            k = cache[0][:, :, :pos + T]
+            v = cache[1][:, :, :pos + T]
+            causal = T > 1                       # prefill (pos == 0) is causal; single steps see all
+        else:
+            causal = True
         a = F.scaled_dot_product_attention(
-            q, k, v, is_causal=True, dropout_p=self.p if self.training else 0.0)
+            q, k, v, is_causal=causal, dropout_p=self.p if self.training else 0.0)
         x = x + self.drop(self.proj(a.transpose(1, 2).reshape(B, T, C)))
         x = x + self.drop(self.fc2(F.gelu(self.fc1(self.ln2(x)))))
         return x
@@ -305,7 +316,8 @@ class Block(nn.Module):
 class VSLM(nn.Module):
     def __init__(self, vocab, block, d=256, layers=4, heads=4, loops=2, drop=0.1):
         super().__init__()
-        self.block, self.loops = block, loops
+        assert d % heads == 0, "d must be divisible by heads"
+        self.block, self.loops, self.d, self.heads = block, loops, d, heads
         self.tok = nn.Embedding(vocab, d)
         self.pos = nn.Embedding(block, d)
         self.loop_emb = nn.Embedding(loops, d)  # "which pass am I on?"
@@ -322,18 +334,34 @@ class VSLM(nn.Module):
             if isinstance(m, nn.Linear) and m.bias is not None:
                 nn.init.zeros_(m.bias)
 
-    def forward(self, idx, targets=None):
+    def make_cache(self, batch=1, device=None, dtype=None):
+        """Preallocated KV cache for fast token-by-token generation (one [k, v] pair per
+        (loop pass, layer), because the same layer keeps a separate cache on each pass)."""
+        w = self.tok.weight
+        device = device or w.device
+        dtype = dtype or w.dtype
+        hd = self.d // self.heads
+        return [[[torch.zeros(batch, blk.h, self.block, hd, device=device, dtype=dtype),
+                  torch.zeros(batch, blk.h, self.block, hd, device=device, dtype=dtype)]
+                 for blk in self.blocks] for _ in range(self.loops)]
+
+    def forward(self, idx, targets=None, cache=None, pos_offset=0):
         B, T = idx.shape
-        x = self.tok(idx) + self.pos(torch.arange(T, device=idx.device))
+        if cache is not None:
+            assert pos_offset + T <= self.block, "sequence longer than block"
+            if T > 1:
+                assert pos_offset == 0, "chunked prefill is not supported; prefill in one call"
+        x = self.tok(idx) + self.pos(torch.arange(pos_offset, pos_offset + T, device=idx.device))
         for i in range(self.loops):          # <- the loop: same weights, used again
             x = x + self.loop_emb.weight[i]
-            for blk in self.blocks:
-                x = blk(x)
+            for j, blk in enumerate(self.blocks):
+                x = blk(x) if cache is None else blk(x, cache[i][j], pos_offset)
         logits = self.head(self.ln_f(x))
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)),
-                                   targets.view(-1), ignore_index=-100)
+            # reshape, not view: sliced targets (x[:, 1:], y[:, 1:]) are not contiguous
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
+                                   targets.reshape(-1), ignore_index=-100)
         return logits, loss
 
 

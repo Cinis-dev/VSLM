@@ -204,14 +204,15 @@ Copy-paste this cell. **The only line you normally change is `STEPS`** (total tr
 # CELL 2 - TRAIN   (change STEPS below, then run this cell)
 # =============================================================================
 STEPS = 1000          # <-- CHANGE ME: total training steps. Resumable: raise it later to train longer.
-#                        Rough T4 speed: about 16 s per step (65536 tokens) -> 1000 steps ~ 4.5 h.
+#                        Rough T4 speed: ~10-16 s per step (65536 tokens), depending on COMPILE.
 #                        Saved progress is kept on Drive, so you can split it over many Colab sessions.
 
 SAVE_EVERY = 100      # auto-save the .checkpoint to Google Drive every N steps
-SAMPLE_EVERY = 100    # every N training steps print a text sample to see how training is going (0 = off)
+SAMPLE_EVERY = 25     # print a sample right after step 1, then every N steps (0 = off)
 SAMPLE_PROMPT = "Once upon a time"   # prompt for that sample (fine-tuning answers it as a chat message instead)
 MAX_HOURS = 0         # 0 = no time limit; e.g. 10 = save & stop cleanly after 10 hours
 SIZE = "250m"         # "250m" (default) | "100m" (faster) | "tiny" (smoke test only)
+COMPILE = True        # let torch.compile optimize the model on the GPU (one-time compile, falls back if needed)
 SFT_WHEN = "finished" # "finished" = fine-tune + write vslm.model when STEPS is reached | "never" = raw only
 
 CONTENT = "/content"
@@ -225,10 +226,11 @@ import subprocess
 import sys
 
 os.chdir(REPO_DIR)
-cmd = [sys.executable, "vslm_engine.py", "--stage", "auto",
+extra = ["--compile"] if COMPILE else []
+cmd = [sys.executable, "-u", "vslm_engine.py", "--stage", "auto",
        "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
        "--size", SIZE, "--steps", str(STEPS), "--save_every", str(SAVE_EVERY),
-       "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT,
+       "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT] + extra + [
        "--max_hours", str(MAX_HOURS), "--sft_when", SFT_WHEN]
 print("Running:", " ".join(cmd), "\n", flush=True)
 proc = subprocess.Popen(cmd)
@@ -250,24 +252,32 @@ if rc != 0:
 What happens next (keep the tab open - Colab stops idle or closed sessions):
 
 1. If there is no checkpoint on Drive yet, it prints `NEW RUN` and starts data preparation in the
-   background (streaming FineWeb-Edu, training the tokenizer on the first documents, writing token
-   shards). Lines starting with `[prep]` show progress while training waits for the first shard.
-2. Training prints every 20 steps, for example
-   `step 20/1000  loss 6.123  lr 1.20e-05  3950 tok/s  eta 4.4h`, and `VAL loss` every 500 steps.
-3. Every `SAMPLE_EVERY` steps (and at the last step) it prints a sample block so you can see how
-   training is going, for example:
+   background (streaming FineWeb-Edu, training the tokenizer on a subset of documents, writing token
+   shards). Lines starting with `[prep]` show tokenizer / shard progress every few seconds while
+   training waits for the first shard. The first shard is small (about 2M tokens) so training starts
+   sooner; later shards are encoded in the background while training runs.
+2. Training prints a step line at least every ~25 seconds and every 10 steps, for example
+   `step 10/1000  loss 6.123  lr 1.20e-05  3950 tok/s  elapsed 0.3m  eta 4.4h  next sample step 25 (~0.2m)`,
+   and `VAL loss` every 500 steps. On a CUDA GPU it may first print an `auto batch:` line (larger
+   micro-batch, same tokens/step; falls back automatically if the GPU runs out of memory) and, with
+   `COMPILE = True`, `torch.compile: compiling ...` followed by `torch.compile ready in ...` (if compiling
+   is not supported it prints a warning and training continues normally).
+3. A sample block is printed right after step 1, then every `SAMPLE_EVERY` steps (default 25) and at
+   the last step, so you can see how training is going, for example:
    ```
-   ===== TRAINING SAMPLE  [train step 100/1000]  (temp 0.7, top_k 40, top_p 0.95, rep 1.1, max_new 80) =====
+   ===== TRAINING SAMPLE  [train step 25/1000]  (temp 0.7, top_k 40, top_p 0.95, rep 1.1, max_new 80, 0.8s) =====
    prompt: Once upon a time
    sample: there was a little girl who lived ...
    ===============================================================
    ```
-   During the fine-tuning at the end the same prompt is answered as a chat message instead:
-   `===== CHAT SAMPLE  [sft step 500/2500] =====` with `you> ...` / `VSLM-1> ...`. Samples are
-   diagnostics: they use up to 80 new tokens and do not change training. Set `SAMPLE_EVERY = 0` to
-   turn them off.
+   The step lines include a countdown like `next sample step 100 (~0.8m)`. During the fine-tuning at
+   the end the same prompt is answered as a chat message instead: `===== CHAT SAMPLE  [sft step 1/2500] =====`
+   with `you> ...` / `VSLM-1> ...` (also right after SFT step 1, then every `SAMPLE_EVERY` steps).
+   Samples are diagnostics: they use up to 80 new tokens and do not change training. Set
+   `SAMPLE_EVERY = 0` to turn them off.
 4. Every `SAVE_EVERY` steps (and when you press Stop, hit `MAX_HOURS`, or finish) it prints
-   `checkpoint saved: step ...` - that is the `.checkpoint` written to Google Drive.
+   `saving checkpoint ...` and `checkpoint saved: step ...` - that is the `.checkpoint` written to
+   Google Drive.
 5. When step `STEPS` is reached it prints `training finished`, runs the fine-tuning (SFT) step
    (`[sft] step ...`), writes `vslm.model` and prints `DONE. Files in ...` with a summary.
 
@@ -288,12 +298,16 @@ Optional settings (leave the defaults unless you need them):
 - `SFT_WHEN = "always"` - fine-tune at the end of every session (costs extra time each session);
   `"never"` - skip fine-tuning, only `vslm_raw.model` is written.
 - `SAVE_EVERY` / `MAX_HOURS` - how often to autosave and when to stop cleanly.
-- `SAMPLE_EVERY` / `SAMPLE_PROMPT` - every N training steps print a sample of what the model currently
-  writes for that prompt (`SAMPLE_EVERY = 0` turns it off). During pretraining it continues the prompt
-  as plain text (`TRAINING SAMPLE`); during fine-tuning it answers it as a chat message (`CHAT SAMPLE`).
+- `SAMPLE_EVERY` / `SAMPLE_PROMPT` - a sample is always printed right after step 1, then every N training
+  steps (`SAMPLE_EVERY = 0` turns samples off). During pretraining it continues the prompt as plain text
+  (`TRAINING SAMPLE`); during fine-tuning it answers it as a chat message (`CHAT SAMPLE`).
+- `COMPILE = True` - let `torch.compile` optimize the model on the GPU after a one-time compile at
+  startup. If it fails or is unsupported, training automatically continues without it; set `False` to
+  skip the compile wait entirely.
 
-Rough T4 timing: about 16 seconds per step for the 250M model -> 1000 steps about 4.5 hours; the
-fine-tuning about 30 minutes. Watch the `tok/s` and `eta` in the log for your actual run.
+Rough T4 timing: originally about 16 seconds per step for the 250M model (1000 steps about 4.5 hours),
+fine-tuning about 30 minutes. The automatic larger micro-batch (when memory allows) and `COMPILE = True`
+can make training faster; watch the printed `tok/s` and `eta` in the log for your actual run.
 
 ---
 

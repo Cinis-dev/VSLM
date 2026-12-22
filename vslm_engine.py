@@ -243,22 +243,32 @@ def _stage_prep(args):
     if not os.path.exists("tok.json"):
         print("training tokenizer ...", flush=True)
         texts = []
+        print(f"downloading {args.tok_docs} docs from {args.dataset} ...", flush=True)
         for i, r in enumerate(open_stream()):
             if i >= args.tok_docs:
                 break
             texts.append(r["text"])
-            if i and i % 2000 == 0:
-                print(f"tokenizer data: {i}/{args.tok_docs} docs", flush=True)
+            if i and i % 1000 == 0:
+                print(f"  tokenizer data: {i}/{args.tok_docs} docs downloaded", flush=True)
+        print(f"  downloaded {len(texts)} docs, adding persona pairs ...", flush=True)
         for _ in range(5000):              # persona / chat style text (no extra dataset download needed)
             h, r = make_pair()
             texts.append(noise(h) + " " + r)
+        print(f"  training BPE tokenizer on {len(texts)} texts (vocab={args.vocab}) ...", flush=True)
         tok = Tokenizer(models.BPE())
         tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
         tok.decoder = decoders.ByteLevel()
         tr = trainers.BpeTrainer(vocab_size=args.vocab, special_tokens=["<pad>", "<eos>", "<user>", "<bot>"],
                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
-        tok.train_from_iterator(texts, tr)
+        # tokenizers train_from_iterator is silent; wrap to show progress every ~1000 texts
+        def progress_iter(it, total):
+            for j, t in enumerate(it):
+                if j and j % 1000 == 0:
+                    print(f"  tokenizer training: {j}/{total} texts", flush=True)
+                yield t
+        tok.train_from_iterator(progress_iter(texts, len(texts)), tr)
         tok.save("tok.json")
+        print("  tokenizer saved to tok.json", flush=True)
         del texts
     tok = load_tok()
 
@@ -272,14 +282,23 @@ def _stage_prep(args):
     def encode(texts):
         return [np.array(e.ids + [EOS], dtype=np.uint16) for e in tok.encode_batch(texts)]
 
+    print(f"streaming dataset for shards (target ~{args.target_tokens/1e6:.0f}M tokens) ...", flush=True)
     it = doc_batches(ds)
+    stream_docs = 0
+    stream_toks = 0
+    last_stream_report = time.time()
     if args.start_doc == 0 and not os.path.exists("val.npy"):
         vbuf, vt = [], 0
         for texts in it:
+            stream_docs += len(texts)
             docs += len(texts)
             arrs = encode(texts)
             vbuf += arrs
             vt += sum(len(a) for a in arrs)
+            stream_toks += sum(len(a) for a in arrs)
+            if time.time() - last_stream_report >= 5:
+                print(f"  streaming: {stream_docs} docs, {stream_toks/1e6:.2f}M tokens ...", flush=True)
+                last_stream_report = time.time()
             if vt >= args.val_tokens:
                 break
         np.save("val.npy", np.concatenate(vbuf))
@@ -314,10 +333,15 @@ def _stage_prep(args):
         shard_doc0 = docs
 
     for texts in it:
+        stream_docs += len(texts)
         docs += len(texts)
         arrs = encode(texts)
         buf += arrs
         bt += sum(len(a) for a in arrs)
+        stream_toks += sum(len(a) for a in arrs)
+        if time.time() - last_stream_report >= 5:
+            print(f"  streaming: {stream_docs} docs, {stream_toks/1e6:.2f}M tokens -> shard_{shard:04d} {bt/1e6:.1f}M/{limit/1e6:.1f}M ...", flush=True)
+            last_stream_report = time.time()
         limit = first_limit if shard == 0 else args.shard_tokens
         if bt >= limit:
             write_shard()
@@ -365,7 +389,7 @@ class Shards:
                 if lines:
                     msg += f"\n  [prep] {lines[-1]}"
             print(msg, flush=True)
-            time.sleep(5)
+            time.sleep(3)
         return True
 
     def _load(self, shard):
@@ -1057,12 +1081,14 @@ def stage_auto(args, device):
                         logf.flush()
                         print(read_text("prep.log")[-3000:])
                         raise SystemExit("data prep failed, see the log above")
-                    if time.time() - last_msg > 7:           # show prep progress while training waits
+                    if time.time() - last_msg > 3:           # show prep progress while training waits
                         lines = [l for l in read_text("prep.log").splitlines() if l.strip()]
-                        print(f"[prep] {lines[-1] if lines else 'starting (downloading dataset / training tokenizer) ...'}",
-                              flush=True)
+                        if lines:
+                            print(f"[prep] {lines[-1]}", flush=True)
+                        else:
+                            print("[prep] starting (downloading dataset / training tokenizer) ...", flush=True)
                         last_msg = time.time()
-                    time.sleep(1.5)
+                    time.sleep(1)
                 for f in ("tok.json", "val.npy"):
                     shutil.copy(f, os.path.join(P, f))
                 a = argparse.Namespace(**vars(args))

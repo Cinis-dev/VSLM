@@ -6,6 +6,8 @@ STEPS = 1000          # <-- CHANGE ME: total training steps. Resumable: raise it
 #                        Saved progress is kept on Drive, so you can split it over many Colab sessions.
 
 SAVE_EVERY = 100      # auto-save the .checkpoint to Google Drive every N steps
+SAMPLE_EVERY = 100    # every N training steps print a text sample to see how training is going (0 = off)
+SAMPLE_PROMPT = "Once upon a time"   # prompt for that sample (fine-tuning answers it as a chat message instead)
 MAX_HOURS = 0         # 0 = no time limit; e.g. 10 = save & stop cleanly after 10 hours
 SIZE = "250m"         # "250m" (default) | "100m" (faster) | "tiny" (smoke test only)
 SFT_WHEN = "finished" # "finished" = fine-tune + write vslm.model when STEPS is reached | "never" = raw only
@@ -24,6 +26,7 @@ os.chdir(REPO_DIR)
 cmd = [sys.executable, "vslm_engine.py", "--stage", "auto",
        "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
        "--size", SIZE, "--steps", str(STEPS), "--save_every", str(SAVE_EVERY),
+       "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT,
        "--max_hours", str(MAX_HOURS), "--sft_when", SFT_WHEN]
 print("Running:", " ".join(cmd), "\n", flush=True)
 proc = subprocess.Popen(cmd)

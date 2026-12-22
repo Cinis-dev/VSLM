@@ -100,6 +100,8 @@ STEPS = 1000          # <-- CHANGE ME: total training steps. Resumable: raise it
 #                        Saved progress is kept on Drive, so you can split it over many Colab sessions.
 
 SAVE_EVERY = 100      # auto-save the .checkpoint to Google Drive every N steps
+SAMPLE_EVERY = 100    # every N training steps print a text sample to see how training is going (0 = off)
+SAMPLE_PROMPT = "Once upon a time"   # prompt for that sample (fine-tuning answers it as a chat message instead)
 MAX_HOURS = 0         # 0 = no time limit; e.g. 10 = save & stop cleanly after 10 hours
 SIZE = "250m"         # "250m" (default) | "100m" (faster) | "tiny" (smoke test only)
 SFT_WHEN = "finished" # "finished" = fine-tune + write vslm.model when STEPS is reached | "never" = raw only
@@ -118,6 +120,7 @@ os.chdir(REPO_DIR)
 cmd = [sys.executable, "vslm_engine.py", "--stage", "auto",
        "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
        "--size", SIZE, "--steps", str(STEPS), "--save_every", str(SAVE_EVERY),
+       "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT,
        "--max_hours", str(MAX_HOURS), "--sft_when", SFT_WHEN]
 print("Running:", " ".join(cmd), "\n", flush=True)
 proc = subprocess.Popen(cmd)
@@ -143,9 +146,21 @@ What happens next (keep the tab open - Colab stops idle or closed sessions):
    shards). Lines starting with `[prep]` show progress while training waits for the first shard.
 2. Training prints every 20 steps, for example
    `step 20/1000  loss 6.123  lr 1.20e-05  3950 tok/s  eta 4.4h`, and `VAL loss` every 500 steps.
-3. Every `SAVE_EVERY` steps (and when you press Stop, hit `MAX_HOURS`, or finish) it prints
+3. Every `SAMPLE_EVERY` steps (and at the last step) it prints a sample block so you can see how
+   training is going, for example:
+   ```
+   ===== TRAINING SAMPLE  [train step 100/1000]  (temp 0.7, top_k 40, top_p 0.95, rep 1.1, max_new 80) =====
+   prompt: Once upon a time
+   sample: there was a little girl who lived ...
+   ===============================================================
+   ```
+   During the fine-tuning at the end the same prompt is answered as a chat message instead:
+   `===== CHAT SAMPLE  [sft step 500/2500] =====` with `you> ...` / `VSLM-1> ...`. Samples are
+   diagnostics: they use up to 80 new tokens and do not change training. Set `SAMPLE_EVERY = 0` to
+   turn them off.
+4. Every `SAVE_EVERY` steps (and when you press Stop, hit `MAX_HOURS`, or finish) it prints
    `checkpoint saved: step ...` - that is the `.checkpoint` written to Google Drive.
-4. When step `STEPS` is reached it prints `training finished`, runs the fine-tuning (SFT) step
+5. When step `STEPS` is reached it prints `training finished`, runs the fine-tuning (SFT) step
    (`[sft] step ...`), writes `vslm.model` and prints `DONE. Files in ...` with a summary.
 
 Re-running Cell 2 later:
@@ -165,6 +180,9 @@ Optional settings (leave the defaults unless you need them):
 - `SFT_WHEN = "always"` - fine-tune at the end of every session (costs extra time each session);
   `"never"` - skip fine-tuning, only `vslm_raw.model` is written.
 - `SAVE_EVERY` / `MAX_HOURS` - how often to autosave and when to stop cleanly.
+- `SAMPLE_EVERY` / `SAMPLE_PROMPT` - every N training steps print a sample of what the model currently
+  writes for that prompt (`SAMPLE_EVERY = 0` turns it off). During pretraining it continues the prompt
+  as plain text (`TRAINING SAMPLE`); during fine-tuning it answers it as a chat message (`CHAT SAMPLE`).
 
 Rough T4 timing: about 16 seconds per step for the 250M model -> 1000 steps about 4.5 hours; the
 fine-tuning about 30 minutes. Watch the `tok/s` and `eta` in the log for your actual run.
@@ -318,22 +336,41 @@ finish Cell 2 or run Cell 5 first.
 
 ---
 
-## Step 5 - Chat on your own computer with `running engine`
+## Step 5 - Chat on your own computer
 
-1. In Google Drive open `MyDrive/vslm/` and download **`vslm.model`** (about 0.5 GB).
-2. Put it in any folder on your computer, e.g. `C:\Users\You\vslm_model\`.
-3. Open the `running engine` folder from this repository:
+Both options need Python 3.10+ with `torch` and `tokenizers` (`python -m pip install torch tokenizers`).
+
+### Option A - Windows app (`windows app/`, Tauri)
+
+1. In Google Drive open `MyDrive/vslm/` and download **`vslm.model`** (about 0.5 GB) into any folder,
+   e.g. `C:\Users\You\vslm_model\`.
+2. Open **VSLM-1** from the Start Menu. If it is not installed yet, run
+   `windows app/src-tauri/target/release/bundle/nsis/VSLM-1_0.1.0_x64-setup.exe` (or the portable
+   `windows app/src-tauri/target/release/vslm-app.exe`).
+3. Drag & drop the folder that contains `vslm.model` onto the window, or click **Choose folder…** /
+   **Choose .model file…**, or paste the folder / file path and click **Use path**.
+4. The app copies the `.model` file into its own folder
+   (`%LOCALAPPDATA%\com.cinis.vslm\models\`), loads it automatically and opens the chat.
+   If the folder has several `.model` files it shows buttons to pick one.
+5. Type a message and press Enter (or **Send**). Temperature and max tokens are under the chat.
+   Installed models can be loaded again or deleted from the **Installed** dropdown.
+
+Details: `windows app/README.md`.
+
+### Option B - Console chat (`running engine/`, any OS)
+
+1. Download **`vslm.model`** into any folder on your computer.
+2. Open the `running engine` folder from this repository:
    - **Windows:** double-click `run_chat.bat` (installs `torch` and `tokenizers` if they are missing).
    - **Any system / terminal:** `cd "running engine"` then `python chat.py` (or `./run_chat.sh`).
-4. When it asks `Model folder or .model file:` type or drag-and-drop the folder that contains the
+3. When it asks `Model folder or .model file:` type or drag-and-drop the folder that contains the
    `.model` file (or the file path itself) and press Enter. If the folder has several `.model` files
    it lets you choose one.
-5. Type a message after `you>` and press Enter. Inside the chat you can change sampling live with
+4. Type a message after `you>` and press Enter. Inside the chat you can change sampling live with
    `/temp 0.7`, `/top_k 40`, `/top_p 0.95`, `/rep 1.1`, `/max 160`, `/seed 42`, see `/settings` or
    `/stats`, list `/help`, and leave with `/exit`.
 
-Details and requirements (Python 3.10+, `torch`, `tokenizers`; CPU is enough): see
-`running engine/README.md`.
+Details: `running engine/README.md`.
 
 ---
 
@@ -414,5 +451,5 @@ print("Run cell 1 to download the newest code and start again.")
 - [ ] Set `STEPS` in Cell 2 and ran it until `DONE` (or stopped and it saved a checkpoint).
 - [ ] `vslm.model` exists in `MyDrive/vslm/` (Cell 2 wrote it, or Cell 5 exported it).
 - [ ] Ran Cell 3 and got answers.
-- [ ] Downloaded `vslm.model`, started `running engine`, pointed it at the folder and chatted.
+- [ ] Downloaded `vslm.model`, added its folder to the Windows app (or started `running engine`) and chatted.
 - [ ] Use Cell 4 only if you want a complete fresh start (then Cell 1 again).

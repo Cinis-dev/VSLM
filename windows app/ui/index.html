@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VSLM-1</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="dropOverlay" class="drop-overlay" aria-hidden="true">
+    <div class="drop-overlay-box">
+      <div class="drop-overlay-icon">⬇</div>
+      <div>Drop the folder with your <b>.model</b> file</div>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">V</div>
+      <div>
+        <div class="brand-title">VSLM-1</div>
+        <div class="brand-sub">Very Small Looping Model</div>
+      </div>
+    </div>
+    <button id="openDirBtn" class="btn ghost" title="Open the app's model folder in Explorer">Open model folder</button>
+  </header>
+
+  <main class="layout">
+    <section class="card import-card">
+      <div class="card-title">Add a model</div>
+      <div id="dropZone" class="drop-zone">
+        <div class="drop-main">Drag &amp; drop the folder with your <b>.model</b> file here</div>
+        <div class="drop-sub">or choose it, or paste the folder / file path below</div>
+      </div>
+      <div class="import-row">
+        <button id="pickFolderBtn" class="btn">Choose folder…</button>
+        <button id="pickFileBtn" class="btn">Choose .model file…</button>
+        <input id="pathInput" class="input path-input" type="text" spellcheck="false" autocomplete="off"
+               placeholder="C:\Users\You\Downloads\vslm" />
+        <button id="usePathBtn" class="btn primary">Use path</button>
+      </div>
+      <div id="importMessage" class="msg hidden"></div>
+      <div id="candidates" class="candidates hidden"></div>
+      <div class="stored-row">
+        <span class="muted">App model folder:</span>
+        <code id="modelsDir" class="dir-path">…</code>
+      </div>
+      <div class="installed-row">
+        <label for="modelSelect" class="muted">Installed:</label>
+        <select id="modelSelect" class="select"></select>
+        <button id="loadBtn" class="btn primary">Load &amp; chat</button>
+        <button id="deleteBtn" class="btn danger ghost">Delete</button>
+      </div>
+    </section>
+
+    <section class="card chat-card">
+      <div class="chat-head">
+        <div id="chatStatus" class="chat-status"><span class="status-dot"></span><span id="chatStatusText">No model loaded</span></div>
+        <button id="clearBtn" class="btn ghost small">Clear chat</button>
+      </div>
+      <div id="messages" class="messages" aria-live="polite"></div>
+      <div class="composer">
+        <input id="chatInput" class="input chat-input" type="text" placeholder="Load a model to start chatting…"
+               autocomplete="off" disabled />
+        <button id="sendBtn" class="btn primary" disabled>Send</button>
+      </div>
+      <div class="settings-row">
+        <label>Temperature <input id="tempInput" class="input num" type="number" min="0" max="5" step="0.1" value="0.7" /></label>
+        <label>Max tokens <input id="maxInput" class="input num" type="number" min="1" max="2048" step="1" value="160" /></label>
+        <span class="muted small">0 = predictable · 0.7 = balanced · 1+ = wilder</span>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

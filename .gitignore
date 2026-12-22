@@ -1,0 +1,12 @@
+# VSLM-1 training artifacts (these live on Google Drive, never in git)
+*.checkpoint
+*.checkpoint.json
+*.model
+*.npy
+shard_*
+prep_done.txt
+shards.json
+tok.json
+*.log
+__pycache__/
+*.pyc

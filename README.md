@@ -7,8 +7,9 @@ with the same weights, so it computes like a 34-layer model. It is pretrained on
 no contractions, "very very good", questions end with ", question?").
 
 - **Train on Google Colab** with 5 copy-paste cells (or the ready-made notebook).
-- **Chat on your own computer** with the `running engine` folder: it asks for the folder containing your
-  `.model` file and then you just talk to it.
+- **Chat on your own computer** with the [`running engine`](running%20engine/README.md) folder or the
+  [`windows app`](windows%20app/README.md) (Tauri): drop in the folder containing your `.model` file and
+  just talk to it.
 
 ---
 
@@ -36,7 +37,7 @@ Then:
    want to export a checkpoint by hand).
 5. Run **Cell 3** to test prompts and sampling settings.
 6. Download `vslm.model` from Google Drive (`MyDrive/vslm/`) and chat with it locally using the
-   [`running engine`](running%20engine/README.md) folder.
+   [`windows app`](windows%20app/README.md) or the [`running engine`](running%20engine/README.md) folder.
 7. **Cell 4** is a full reset: it deletes *everything* this project created (code, scratch data and the
    Drive folder with checkpoints and model) except the notebook cells themselves. Use it only when you
    want to wipe everything and start from zero, then run Cell 1 again.
@@ -114,6 +115,11 @@ What happens when you run it:
   on the first documents and writes token shards; consumed shards are deleted so local disk stays small.
 - **Training** prints loss, learning rate, tokens/second and an ETA every 20 steps and validation loss
   every 500 steps.
+- **Sampling while training:** every `SAMPLE_EVERY` steps (and at the last step) it prints a
+  `TRAINING SAMPLE` block showing your `SAMPLE_PROMPT` and what the model currently continues it with
+  (up to 80 new tokens, does not affect training). During the fine-tuning at the end it prints a
+  `CHAT SAMPLE` block (`you> ...` / `VSLM-1> ...`) for the same prompt. Set `SAMPLE_EVERY = 0` to turn
+  samples off.
 - **Autosave:** the `.checkpoint` is saved to Google Drive every `SAVE_EVERY` steps, when `MAX_HOURS`
   is reached, when training finishes, and when you stop the cell (Stop button / Ctrl-C). A save that
   gets interrupted mid-write is never corrupted (atomic write).
@@ -130,6 +136,8 @@ Knobs at the top (only `STEPS` normally needs editing):
 |---|---|---|
 | `STEPS` | `1000` | Total optimizer steps to train. Raise it later to train longer. |
 | `SAVE_EVERY` | `100` | Autosave the `.checkpoint` to Drive every N steps. |
+| `SAMPLE_EVERY` | `100` | Every N training steps print a sample so you can watch progress (`0` = off). Also printed at the last step and during fine-tuning. |
+| `SAMPLE_PROMPT` | `"Once upon a time"` | Prompt for those samples: pretraining continues it as text, fine-tuning answers it as a chat message. |
 | `MAX_HOURS` | `0` | `0` = no limit; e.g. `10` = save and stop cleanly after 10 hours. |
 | `SIZE` | `"250m"` | `"250m"` (default), `"100m"` (faster, ~110M params), `"tiny"` (pipeline smoke test only). |
 | `SFT_WHEN` | `"finished"` | `"finished"` = fine-tune + write `vslm.model` when `STEPS` is reached; `"always"` = after every session; `"never"` = raw model only (`vslm_raw.model`). |
@@ -148,6 +156,8 @@ STEPS = 1000          # <-- CHANGE ME: total training steps. Resumable: raise it
 #                        Saved progress is kept on Drive, so you can split it over many Colab sessions.
 
 SAVE_EVERY = 100      # auto-save the .checkpoint to Google Drive every N steps
+SAMPLE_EVERY = 100    # every N training steps print a text sample to see how training is going (0 = off)
+SAMPLE_PROMPT = "Once upon a time"   # prompt for that sample (fine-tuning answers it as a chat message instead)
 MAX_HOURS = 0         # 0 = no time limit; e.g. 10 = save & stop cleanly after 10 hours
 SIZE = "250m"         # "250m" (default) | "100m" (faster) | "tiny" (smoke test only)
 SFT_WHEN = "finished" # "finished" = fine-tune + write vslm.model when STEPS is reached | "never" = raw only
@@ -166,6 +176,7 @@ os.chdir(REPO_DIR)
 cmd = [sys.executable, "vslm_engine.py", "--stage", "auto",
        "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
        "--size", SIZE, "--steps", str(STEPS), "--save_every", str(SAVE_EVERY),
+       "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT,
        "--max_hours", str(MAX_HOURS), "--sft_when", SFT_WHEN]
 print("Running:", " ".join(cmd), "\n", flush=True)
 proc = subprocess.Popen(cmd)
@@ -424,7 +435,24 @@ safe to lose and is what Cell 4 cleans.
 
 ---
 
-## Chat locally: `running engine/`
+## Chat locally: `running engine/` and `windows app/`
+
+Both need Python 3.10+ with `torch` and `tokenizers` (`python -m pip install torch tokenizers`).
+
+**Option A - `windows app/` (Tauri desktop app for Windows):**
+
+1. Download `vslm.model` from Google Drive (`MyDrive/vslm/`) into any folder.
+2. Open **VSLM-1** from the Start Menu (or run the installer
+   `windows app/src-tauri/target/release/bundle/nsis/VSLM-1_0.1.0_x64-setup.exe`, or
+   `windows app/src-tauri/target/release/vslm-app.exe`).
+3. Drag & drop the folder with the `.model` file onto the window, or use **Choose folder…** /
+   **Choose .model file…** / paste the path and press **Use path**.
+4. The app copies the `.model` into its own folder (`%LOCALAPPDATA%\com.cinis.vslm\models\`), loads
+   it and opens the chat. Temperature and max tokens are under the chat.
+
+Full details: [`windows app/README.md`](windows%20app/README.md).
+
+**Option B - `running engine/` (console chat, any OS):**
 
 1. Download `vslm.model` from Google Drive (`MyDrive/vslm/`).
 2. Put it in any folder on your computer.
@@ -447,6 +475,7 @@ Full details: [`running engine/README.md`](running%20engine/README.md).
 | `vslm2.py` | Rewrites normal answers into VSLM-1 speech (`rockyfy`) and loads real Q&A data. |
 | `vslm_engine.py` | The engine: `auto`, `prep`, `train`, `sft`, `export`, `test`, `run`, `info`, `selftest`. |
 | `running engine/` | Local chat app for `.model` files (`chat.py`, `run_chat.bat`, `run_chat.sh`, README). |
+| `windows app/` | Tauri 2 Windows desktop app: drag/drop a folder, copies the `.model` into the app folder, chats in a window (`ui/`, `src-tauri/`, README). |
 | `colab/cell1_update.py` ... `cell5_export.py` | Source of the 5 Colab cells (single source of truth for README, INSTRUCTIONS and the notebook). |
 | `colab/build_docs.py` | Regenerates the cell blocks in README.md/INSTRUCTIONS.md and `VSLM_Colab.ipynb`; `--check` verifies they are in sync. |
 | `VSLM_Colab.ipynb` | Ready-to-open Colab notebook containing the 5 cells. |
@@ -468,6 +497,10 @@ python vslm_engine.py --help
 Local/custom dataset: add `--dataset json --data_files path/to/file.jsonl` (a `text` field per line)
 to `auto` or `prep`; `--persona_only` makes SFT skip the HuggingFace Q&A download (offline tests).
 Old `--total_tokens` still works when `--steps 0` is used.
+Training samples from the terminal: add `--sampleevery 100 --sampleprompt "Once upon a time"` to
+`auto`, `train` or `sft`; every N steps it prints a sample of what the model generates for that prompt
+(text continuation during pretraining, chat answer during SFT). Sampling settings come from `--temp`,
+`--top_k`, `--top_p`, `--rep`, `--max_new` (samples during training use at most 80 new tokens).
 
 ---
 

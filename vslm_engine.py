@@ -9,7 +9,9 @@ Stages:
            .checkpoint (model + optimizer + data position + tokenizer). Target length is either
            --steps N (total optimizer steps, resumable; raise N later to train further) or
            --total_tokens (steps derived from the token budget). LR = warmup, constant, then linear
-           decay over the last 15% of the target steps.
+           decay over the last 15% of the target steps. --sampleevery N --sampleprompt "..." prints a
+           sample every N steps to show how training is going (plain text continuation in pretraining,
+           chat answer during SFT).
   sft    : fine-tunes on real Q&A whose answers are rewritten into VSLM-1 speech (rockyfy) + persona pairs.
   auto   : ONE command for Colab: prep in background + train/resume + sft + write .model; everything
            that must survive lives in --persist (Google Drive). Safe to run again and again: it resumes.
@@ -411,11 +413,26 @@ def stage_train(args, device):
     warm = int(ck_meta.get("warmup_steps", min(500, max(1, total_steps // 10))))
     decay_start = int(total_steps * 0.85)
     save_every = max(1, int(args.save_every))
+    tok_text = read_text(args.tok) if args.tok and os.path.exists(args.tok) else None
+    sample_every = max(0, int(getattr(args, "sampleevery", 0) or 0))
+    sample_prompt = (getattr(args, "sampleprompt", "") or "").strip() or "Once upon a time"
+    tok_s = None
+    if sample_every:
+        if tok_text:
+            from tokenizers import Tokenizer
+            tok_s = Tokenizer.from_str(tok_text)
+        else:
+            print(f"WARNING: --sampleevery is set but tokenizer {args.tok!r} was not found, so samples are off "
+                  f"(use --tok tok.json)", flush=True)
+            sample_every = 0
     print(f"size={args.size} unique params ~{count_unique(cfg)/1e6:.0f}M (actual "
           f"{sum(p.numel() for p in model.parameters())/1e6:.0f}M), loops x{cfg['loops']}, "
           f"block {cfg['block']}, dtype {dtype}, tokens/step {tps}", flush=True)
     print(f"total steps {total_steps} ({total_tokens/1e9:.2f}B tokens), already at step {state['step']}, "
           f"warmup {warm}, checkpoint every {save_every} steps", flush=True)
+    if sample_every:
+        print(f"text sample every {sample_every} steps: prompt {sample_prompt!r} -> continuation "
+              f"(max {max(1, min(int(args.max_new), 80))} new tokens)", flush=True)
 
     def lr_at(s):
         if s < warm:
@@ -425,7 +442,6 @@ def stage_train(args, device):
         p = (s - decay_start) / max(1, total_steps - decay_start)
         return args.lr * (1 - 0.9 * min(1.0, p))
 
-    tok_text = read_text(args.tok) if args.tok and os.path.exists(args.tok) else None
     val = np.load("val.npy")
     stop = {"flag": False}                    # Ctrl-C / kill / Colab stop => save a checkpoint and exit
     reader = Shards(cfg["block"], state["shard"], state["offset"], stop)
@@ -499,6 +515,13 @@ def stage_train(args, device):
                 print(f"BENCH: {rate:.0f} tokens/s on this device. {total_steps} steps = {total_tokens/1e9:.2f}B tokens "
                       f"would take {total_tokens / max(rate, 1) / 3600:.1f} hours.", flush=True)
                 return "bench"
+            if sample_every and (step % sample_every == 0 or step == total_steps):
+                try:
+                    training_sample(model, tok_s, sample_prompt, device, args, raw=True, step=step, total=total_steps)
+                except Exception as e:          # a diagnostic sample must never kill a long training run
+                    print(f"WARNING: training sample failed ({type(e).__name__}: {e}); training continues", flush=True)
+                    if device == "cuda":
+                        torch.cuda.empty_cache()
             if step % 500 == 0 or step == total_steps:
                 print(f"step {step}  VAL loss {evaluate(model, val, cfg['block'], args.micro, device, dtype, amp):.3f}",
                       flush=True)
@@ -594,6 +617,40 @@ def generate(model, tok, text, device, max_new=160, temp=0.7, top_k=40, top_p=0.
     return tok.decode(out)
 
 
+@torch.no_grad()
+def training_sample(model, tok, prompt, device, args, raw=True, step=None, total=None, tag="train"):
+    """Print one prompt -> completion sample while training. Diagnostic only: restores the model's
+    train/eval mode and the RNG state afterwards, so it does not disturb the training run."""
+    prompt = (prompt or "").strip() or ("Once upon a time" if raw else "hello")
+    if raw and not tok.encode(prompt).ids:      # e.g. empty prompt after tokenization
+        prompt = "Once upon a time"
+    n_new = max(1, min(int(getattr(args, "max_new", 80) or 80), 80))
+    cpu_rng = torch.random.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state_all() if device == "cuda" and torch.cuda.is_available() else None
+    was_training = model.training
+    model.eval()
+    try:
+        out = generate(model, tok, prompt, device, max_new=n_new, temp=args.temp, top_k=args.top_k,
+                       top_p=args.top_p, rep=args.rep, raw=raw)
+    finally:
+        model.train(was_training)
+        torch.random.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state_all(cuda_rng)
+    out = out.strip()
+    where = f"step {step}/{total}" if step is not None else "now"
+    settings = f"temp {args.temp}, top_k {args.top_k}, top_p {args.top_p}, rep {args.rep}, max_new {n_new}"
+    if raw:
+        print(f"\n===== TRAINING SAMPLE  [{tag} {where}]  ({settings}) =====\n"
+              f"prompt: {prompt}\nsample: {out}\n"
+              f"===============================================================", flush=True)
+    else:
+        print(f"\n===== CHAT SAMPLE  [{tag} {where}]  ({settings}) =====\n"
+              f"you> {prompt}\nVSLM-1> {out}\n"
+              f"==========================================", flush=True)
+    return out
+
+
 # ----------------------------------------------------------------------------
 # SFT
 # ----------------------------------------------------------------------------
@@ -608,6 +665,12 @@ def stage_sft(args, device):
     model.load_state_dict(ck["state"])
     del ck
     print("story sample:", generate(model, tok, "Once upon a time", device, raw=True, max_new=80), flush=True)
+    model.train()
+    sample_every = max(0, int(getattr(args, "sampleevery", 0) or 0))
+    sample_prompt = (getattr(args, "sampleprompt", "") or "").strip() or "Once upon a time"
+    if sample_every:
+        print(f"chat sample every {sample_every} SFT steps: prompt {sample_prompt!r} -> VSLM-1 answer "
+              f"(max {max(1, min(int(args.max_new), 80))} new tokens)", flush=True)
 
     pairs = [] if args.persona_only else load_chat_pairs()[:args.sft_pairs]
     for _ in range(args.persona):
@@ -659,6 +722,14 @@ def stage_sft(args, device):
             model.train()
             print(f"[sft] step {step + 1}/{args.sft_steps}  train {tot / max(1, args.accum):.3f}  val {vl.item():.3f}  "
                   f"{time.time()-t0:.0f}s", flush=True)
+        if sample_every and ((step + 1) % sample_every == 0 or step == args.sft_steps - 1):
+            try:
+                training_sample(model, tok, sample_prompt, device, args, raw=False,
+                                step=step + 1, total=args.sft_steps, tag="sft")
+            except Exception as e:
+                print(f"WARNING: chat sample failed ({type(e).__name__}: {e}); fine-tuning continues", flush=True)
+                if device == "cuda":
+                    torch.cuda.empty_cache()
     meta = dict(ck_meta, stage="sft", sft_steps=args.sft_steps, sft_pairs=len(ex))
     out = {"format": CKPT_FMT, "version": 1, "stage": "sft", "cfg": cfg,
            "state": model.state_dict(), "tokenizer": tok_text, "meta": meta}
@@ -976,6 +1047,7 @@ def stage_selftest(args, device):
         b.micro, b.accum, b.lr, b.save_every, b.bench, b.max_hours = 4, 2, 1e-3, 10, 0, 0
         b.steps, b.total_tokens = 30, 0.0          # 30 total steps
         b.ckpt, b.resume, b.start_shard, b.tok = "t.checkpoint", False, 0, "tok.json"
+        b.sampleevery, b.sampleprompt = 10, "hello"   # exercise periodic training samples
 
         assert stage_train(b, device) == "finished"
         assert os.path.exists("t.checkpoint") and os.path.exists("t.checkpoint.json")
@@ -1003,6 +1075,7 @@ def stage_selftest(args, device):
         s.ckpt, s.persona_only, s.sft_steps, s.sft_pairs, s.persona = "t.checkpoint", True, 10, 0, 400
         s.micro, s.accum, s.out_ckpt, s.out_model = 4, 1, "t_sft.checkpoint", "t.model"
         s.temp, s.top_k, s.top_p, s.rep, s.max_new = 0.7, 40, 0.95, 1.1, 40
+        s.sampleevery, s.sampleprompt = 5, "hello"    # exercise periodic chat samples during SFT
         stage_sft(s, device)
 
         # ---- export must work without tok.json (embedded in the checkpoint)
@@ -1111,6 +1184,10 @@ def main():
     ap.add_argument("--ckpt", default="vslm.checkpoint", help="train: save path (and resume source); sft/export: input")
     ap.add_argument("--resume", action="store_true", help="continue training from --ckpt")
     ap.add_argument("--save_every", type=int, default=300, help="train: autosave .checkpoint every N steps")
+    ap.add_argument("--sampleevery", "--sample_every", dest="sampleevery", type=int, default=0,
+                    help="train/sft: print a text sample every N steps to see how training is going (0 = off)")
+    ap.add_argument("--sampleprompt", "--sample_prompt", dest="sampleprompt", default="Once upon a time",
+                    help="train/sft: prompt for --sampleevery (pretrain continues it as text; SFT answers it as chat)")
     ap.add_argument("--max_hours", type=float, default=0, help="train: save & stop after this many hours (0 = off)")
     ap.add_argument("--bench", type=int, default=0, help="run N steps, print tokens/s, exit")
     # sft

@@ -619,7 +619,7 @@ def stage_train(args, device):
     dtype, scaler, amp = amp_setup(device)
     ck, ck_meta = None, {}
     if args.resume:
-        ck = load_file(args.ckpt, device, CKPT_FMT)
+        ck = load_file(getattr(args, "resume_from", None) or args.ckpt, device, CKPT_FMT)
         if ck.get("stage") != "pretrain":
             raise SystemExit(f"{args.ckpt} is a '{ck.get('stage')}' checkpoint, not a pretrain one")
         cfg = ck["cfg"]                      # the checkpoint decides the architecture
@@ -647,7 +647,7 @@ def stage_train(args, device):
         model.load_state_dict(ck["state"])
         opt.load_state_dict(ck["opt"])
         state = ck["data"]
-        print(f"resumed from {args.ckpt}: step {state['step']}, shard {state['shard']}, "
+        print(f"resumed from {getattr(args, 'resume_from', None) or args.ckpt}: step {state['step']}, shard {state['shard']}, "
               f"offset {state['offset']}, {ck_meta.get('tokens_seen', 0)/1e6:.1f}M tokens seen", flush=True)
         del ck
     tps = args.micro * args.accum * cfg["block"]
@@ -697,7 +697,9 @@ def stage_train(args, device):
     model.train()
     step = int(state["step"])
 
-    def save():
+    final = getattr(args, "final_ckpt", None)       # cell 2: autosaves go to --ckpt, the end state to --final_ckpt
+
+    def save(final_path=None):
         nonlocal saved_pos
         info = json.loads(read_text(info_path)) if os.path.exists(info_path) else {}
         data = dict(step=step, shard=reader.shard, offset=reader.offset,
@@ -708,10 +710,12 @@ def stage_train(args, device):
                "state": model.state_dict(), "opt": opt.state_dict(), "data": data, "meta": meta}
         if tok_text:
             obj["tokenizer"] = tok_text
-        print(f"\n=== CHECKPOINT at step {step} (shard {reader.shard}, offset {reader.offset}) -> {args.ckpt} ===",
-              flush=True)
+        target = final_path or args.ckpt
+        print(f"\n=== {'FINAL ' if final_path else ''}CHECKPOINT at step {step} (shard {reader.shard}, "
+              f"offset {reader.offset}) -> {target} ===", flush=True)
         set_phase(f"saving checkpoint at step {step}")
-        saver.save(obj, args.ckpt, args.ckpt + ".json", dict(stage="pretrain", cfg=cfg, data=data, meta=meta),
+        os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+        saver.save(obj, target, target + ".json", dict(stage="pretrain", cfg=cfg, data=data, meta=meta),
                    label=f"step {step} ")
         set_phase("training")
         saved_pos = (step, reader.shard, reader.offset)
@@ -785,6 +789,7 @@ def stage_train(args, device):
         old = {}
 
     reason = "finished"
+    final_saved = False
     try:
         while step < total_steps and not stop["flag"]:
             while True:                         # retry this step with a smaller micro-batch after CUDA OOM
@@ -854,7 +859,7 @@ def stage_train(args, device):
             if step % 500 == 0 or step == total_steps:
                 print(f"step {step}  VAL loss {evaluate(model, val, cfg['block'], args.micro, device, dtype, amp):.3f}",
                       flush=True)
-            if step % save_every == 0 or step == total_steps:
+            if step % save_every == 0 or (step == total_steps and not final):
                 save()
             if args.max_hours and (time.time() - t0) > args.max_hours * 3600:
                 print(f"max_hours ({args.max_hours}) reached, saving and stopping (run again to resume)", flush=True)
@@ -866,22 +871,38 @@ def stage_train(args, device):
         else:
             if stop["flag"] and step < total_steps:
                 reason = "stopped"
-        if saved_pos != (step, reader.shard, reader.offset):
+        if final:
+            save(final)                             # finished / stopped / time limit: the end state -> .finished
+            final_saved = True
+        elif saved_pos != (step, reader.shard, reader.offset):
             save()
     finally:
         for sig, h in old.items():
             signal.signal(sig, h)
         if not saver.wait():
+            final_saved = False
             print("WARNING: the final checkpoint may not be on Drive. Check the message above before closing Colab.",
                   flush=True)
+    if final and final_saved:                       # the mid-training autosave is obsolete now
+        keep = {os.path.abspath(final), os.path.abspath(final) + ".json"}
+        for f in (args.ckpt, args.ckpt + ".json"):
+            if os.path.exists(f) and os.path.abspath(f) not in keep:
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        try:
+            os.rmdir(os.path.dirname(os.path.abspath(args.ckpt)))     # the autosave folder, if now empty
+        except OSError:
+            pass
 
     if reason == "finished":
-        print(f"training finished at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}", flush=True)
+        print(f"training finished at step {step}/{total_steps}. Checkpoint saved to {final or args.ckpt}", flush=True)
     elif reason == "stopped":
-        print(f"stopped by signal at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}; run again to continue.",
+        print(f"stopped by signal at step {step}/{total_steps}. Checkpoint saved to {final or args.ckpt}; run again to continue.",
               flush=True)
     elif reason == "time":
-        print(f"stopped after {args.max_hours}h at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}; "
+        print(f"stopped after {args.max_hours}h at step {step}/{total_steps}. Checkpoint saved to {final or args.ckpt}; "
               f"run again to continue.", flush=True)
     elif reason == "no_data":
         print(f"WARNING: data ran out at step {step}/{total_steps}. Checkpoint saved; run again to continue "
@@ -1197,10 +1218,27 @@ def stage_info(args, device):
 def _print_done(P):
     print(f"\nDONE. Files in {P}:\n"
           f"  vslm.model            chat-ready, fp16, tokenizer inside  <- download this one\n"
-          f"  vslm.checkpoint       pretraining state (resumable; raise STEPS to train further)\n"
-          f"  vslm_sft.checkpoint   fine-tuned state\n"
+          f"  vslm.finished         pretraining state (resumable; raise STEPS to train further)\n"
+          f"  vslm_sft.finished     fine-tuned state\n"
           f"  tok.json, val.npy     tokenizer + validation data (needed to resume pretraining)\n"
           f"Next: test it with cell 3, or download vslm.model and chat locally with `running engine`.", flush=True)
+
+
+def pick_resume(paths):
+    """Of the given checkpoint paths that exist, return (path, step) for the one furthest along (by its
+    .json sidecar). Ties go to the earlier path in the list. None if none exist."""
+    best = None
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            st = int(json.loads(read_text(p + ".json"))["data"]["step"])
+        except (OSError, ValueError, KeyError):
+            raise SystemExit(f"{p} exists but {p}.json is missing or unreadable, so the data position is unknown. "
+                             f"Run cell 4 to reset and start over.")
+        if best is None or st > best[1]:
+            best = (p, st)
+    return best
 
 
 class PrepRelay(threading.Thread):
@@ -1246,9 +1284,12 @@ def stage_auto(args, device):
     cwd0 = os.getcwd()
     os.chdir(D)
     try:
-        ckpt = os.path.join(P, "vslm.checkpoint")
+        autosave = os.path.join(P, "autosave", "vslm.checkpoint")     # mid-training saves
+        final_ck = os.path.join(P, "vslm.finished")                    # written when training ends or is stopped
+        found = pick_resume([autosave, final_ck, os.path.join(P, "vslm.checkpoint")])   # last one: older runs
+        ckpt = found[0] if found else final_ck
         side = ckpt + ".json"
-        sft_ckpt = os.path.join(P, "vslm_sft.checkpoint")
+        sft_ckpt = os.path.join(P, "vslm_sft.finished")
         marker = os.path.join(P, "sft_done.json")
         model_path = os.path.join(P, "vslm.model")
         for f in glob.glob("shard_*") + ["prep_done.txt", "shards.json", "prep.log", "prep_failed.txt",
@@ -1256,7 +1297,7 @@ def stage_auto(args, device):
             if os.path.exists(f):
                 os.remove(f)
 
-        resume = os.path.exists(ckpt)
+        resume = found is not None
         start_doc, start_shard, status, sc = 0, 0, None, None
         if resume:
             if not os.path.exists(side):
@@ -1280,8 +1321,9 @@ def stage_auto(args, device):
                 status = "finished"
         else:
             print("NEW RUN (no checkpoint in the persist folder). Cleaning old artifacts there ...", flush=True)
-            for f in ("vslm.checkpoint.json", "vslm_sft.checkpoint", "vslm.model", "vslm_raw.model",
-                      "sft_done.json", "tok.json", "val.npy"):
+            for f in ("vslm.checkpoint.json", "vslm_sft.checkpoint", "vslm.finished", "vslm.finished.json",
+                      "vslm_sft.finished", "vslm.model", "vslm_raw.model", "sft_done.json", "tok.json", "val.npy",
+                      os.path.join("autosave", "vslm.checkpoint"), os.path.join("autosave", "vslm.checkpoint.json")):
                 p = os.path.join(P, f)
                 if os.path.exists(p):
                     os.remove(p)
@@ -1324,8 +1366,13 @@ def stage_auto(args, device):
                 for f in ("tok.json", "val.npy"):
                     shutil.copy(f, os.path.join(P, f))
                 a = argparse.Namespace(**vars(args))
-                a.ckpt, a.resume, a.start_shard, a.tok = ckpt, resume, start_shard, "tok.json"
+                a.ckpt, a.final_ckpt, a.resume, a.start_shard, a.tok = autosave, final_ck, resume, start_shard, "tok.json"
+                a.resume_from = ckpt if resume else None
                 status = stage_train(a, device)
+                ckpt, side = final_ck, final_ck + ".json"      # the end state of this run
+                for old_f in (os.path.join(P, "vslm.checkpoint"), os.path.join(P, "vslm.checkpoint.json")):
+                    if os.path.exists(old_f) and os.path.exists(final_ck + ".json"):   # superseded older-run file
+                        os.remove(old_f)
             finally:
                 relay.stop()
                 proc.terminate()
@@ -1346,6 +1393,9 @@ def stage_auto(args, device):
                   "run cell 2 again and prep will continue from there.", flush=True)
             return
         if status == "bench":
+            return
+        if args.sft_when == "defer":      # cell 2 asks 'continue training?' first and fine-tunes at the very end
+            print(f"\nTraining is saved as {ckpt}. Fine-tuning is postponed.", flush=True)
             return
         want_sft = (status == "finished" and args.sft_when != "never") or (status == "time" and args.sft_when == "always")
         if want_sft:
@@ -1476,6 +1526,17 @@ def stage_selftest(args, device):
         del ck
         print("ok: resume continued from step 30 to step 60 (same warmup)", flush=True)
 
+        # ---- cell-2 style: autosaves in their own folder, end state in <name>.finished
+        c = argparse.Namespace(**vars(b))
+        c.ckpt, c.final_ckpt, c.resume_from, c.resume, c.steps = "auto_dir/t.checkpoint", "t.finished", "t.checkpoint", True, 70
+        assert stage_train(c, device) == "finished"
+        assert os.path.exists("t.finished") and os.path.exists("t.finished.json")
+        assert not os.path.exists("auto_dir"), "autosave folder should be gone after the final save"
+        assert load_file("t.finished", "cpu", CKPT_FMT)["data"]["step"] == 70
+        assert pick_resume(["auto_dir/t.checkpoint", "t.finished", "t.checkpoint"]) == ("t.finished", 70)
+        assert pick_resume(["nope1", "nope2"]) is None
+        print("ok: autosaves go to their own folder, the end state is saved as .finished, resume picks the newest", flush=True)
+
         # ---- sft
         s = argparse.Namespace(**vars(b))
         s.ckpt, s.persona_only, s.sft_steps, s.sft_pairs, s.persona = "t.checkpoint", True, 10, 0, 400
@@ -1556,8 +1617,9 @@ def main():
     ap.add_argument("--persist", default="/content/drive/MyDrive/vslm",
                     help="auto: folder that survives (Google Drive): checkpoint, tokenizer, val.npy, .model")
     ap.add_argument("--datadir", default="/content/vslm_data", help="auto: local scratch for token shards")
-    ap.add_argument("--sft_when", choices=["finished", "always", "never"], default="finished",
-                    help="auto: fine-tune + write vslm.model when training finished / after every session / never")
+    ap.add_argument("--sft_when", choices=["finished", "always", "never", "defer"], default="finished",
+                    help="auto: fine-tune + write vslm.model when training finished / after every session / never "
+                         "(defer = neither now; cell 2 fine-tunes after you decline to train further)")
     ap.add_argument("--persona_only", action="store_true", help="sft: skip the HuggingFace Q&A data (offline test)")
     ap.add_argument("--prompts", default="", help="test: prompts separated by ||")
     ap.add_argument("--interactive", action="store_true", help="test: then keep asking for prompts")

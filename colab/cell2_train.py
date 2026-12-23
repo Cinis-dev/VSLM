@@ -5,7 +5,8 @@ STEPS = 1000          # <-- CHANGE ME: total training steps. Resumable: raise it
 #                        Rough T4 speed: ~12-20 s per step (65536 tokens). 1000 steps = roughly 4-5 hours.
 #                        Saved progress is kept on Drive, so you can split it over many Colab sessions.
 
-SAVE_EVERY = 50       # save the .checkpoint to Google Drive every N steps (~10-15 min on a T4)
+SAVE_EVERY = 50       # autosave a .checkpoint (Drive folder 'autosave') every N steps (~10-15 min on a T4).
+#                        When training finishes or you stop it, the end state is saved as vslm.finished.
 SAMPLE_EVERY = 20     # print a sample right after step 1, then every N steps (0 = off)
 SAMPLE_PROMPT = "Once upon a time"   # prompt for that sample (fine-tuning answers it as a chat message instead)
 MAX_HOURS = 0         # 0 = no time limit; e.g. 10 = save & stop cleanly after 10 hours
@@ -18,6 +19,7 @@ REPO_DIR = f"{CONTENT}/vslm"
 SCRATCH_DIR = f"{CONTENT}/vslm_data"
 DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
+import json
 import os
 import shutil
 import signal
@@ -77,12 +79,68 @@ print("loss / speed / VRAM, a text sample after step 1, and a CHECKPOINT line ev
 print("prints for 45 s you get an '[alive] ...' line, so silence never means 'stuck'.\n")
 
 extra = ["--compile"] if COMPILE else []
-cmd = [sys.executable, "-u", "vslm_engine.py", "--stage", "auto",
-       "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
-       "--size", SIZE, "--steps", str(STEPS), "--save_every", str(SAVE_EVERY),
-       "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT] + extra + [
-       "--max_hours", str(MAX_HOURS), "--sft_when", SFT_WHEN]
-print("Running:", " ".join(cmd), "\n", flush=True)
-rc = run_live(cmd)
-if rc != 0:
-    print(f"\nTraining process exited with code {rc}. Scroll up for the error (or read train.log on Drive).")
+
+
+def engine_cmd(steps, sft_when):
+    return [sys.executable, "-u", "vslm_engine.py", "--stage", "auto",
+            "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
+            "--size", SIZE, "--steps", str(steps), "--save_every", str(SAVE_EVERY),
+            "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT] + extra + [
+            "--max_hours", str(MAX_HOURS), "--sft_when", sft_when]
+
+
+def saved_step():
+    """Step of the newest saved checkpoint on Drive (None = nothing saved yet)."""
+    best = None
+    for name in ("autosave/vslm.checkpoint", "vslm.finished", "vslm.checkpoint"):
+        try:
+            with open(os.path.join(DRIVE_DIR, name + ".json")) as f:
+                st = int(json.load(f)["data"]["step"])
+            best = st if best is None else max(best, st)
+        except (OSError, ValueError, KeyError):
+            pass
+    return best
+
+
+def ask(question):
+    try:
+        return input(question).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return "n"
+
+
+# "finished" = the chat fine-tuning is postponed until you answer N below (so it does not run on every extension)
+sft_now = "defer" if SFT_WHEN == "finished" else SFT_WHEN
+target = STEPS
+while True:
+    cmd = engine_cmd(target, sft_now)
+    print("Running:", " ".join(cmd), "\n", flush=True)
+    rc = run_live(cmd)
+    if rc != 0:
+        print(f"\nTraining process exited with code {rc}. Scroll up for the error (or read train.log on Drive).")
+        break
+    seen = saved_step()
+    if seen is None:
+        break
+    done = seen >= target
+    print("\n" + "=" * 70)
+    print(("TRAINING FINISHED at step %d." % seen) if done else
+          ("TRAINING STOPPED at step %d of %d." % (seen, target)))
+    print("Your checkpoint: %s/vslm.finished" % DRIVE_DIR)
+    print("=" * 70)
+    if ask("Continue training? (y/n): ") not in ("y", "yes"):
+        if done and SFT_WHEN == "finished":
+            print("\nOK. Now making the chat model (fine-tuning) ...\n", flush=True)
+            rc = run_live(engine_cmd(seen, "finished"))
+        elif not done:
+            print("\nOK. Run this cell again any time to continue from the saved checkpoint.")
+        break
+    default = 0 if done else target - seen
+    while True:
+        raw = ask("How many more steps? " + (f"(Enter = {default}, up to the planned {target}) " if default else ""))
+        raw = raw or (str(default) if default else "")
+        if raw.isdigit() and int(raw) > 0:
+            break
+        print("Please type a whole number of steps, for example 500.")
+    target = seen + int(raw)
+    print(f"\nContinuing from step {seen} to step {target}.\n", flush=True)

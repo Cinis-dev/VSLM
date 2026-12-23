@@ -71,4 +71,4 @@ print("Testing", model_path, "\n", flush=True)
 rc = run_live(cmd)
 if rc != 0:
     print("\nTest failed. Did you run cell 1 (mounts Drive and downloads the code) and cell 2 until it finished?")
-    print("If training is not finished yet, cell 5 can export a .model from the current .checkpoint.")
+    print("If training is not finished yet, cell 5 can export a .model from the saved checkpoint.")

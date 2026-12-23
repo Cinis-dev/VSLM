@@ -1,7 +1,7 @@
 # =============================================================================
 # CELL 5 - MAKE A .model FILE FROM A .checkpoint FILE
 # =============================================================================
-CKPT_FILE = "auto"   # "auto" = vslm_sft.checkpoint if it exists (chat-tuned), else vslm.checkpoint (raw)
+CKPT_FILE = "auto"   # "auto" = vslm_sft.finished if it exists (chat-tuned), else the newest pretraining checkpoint (raw)
 OUT_FILE = "auto"    # "auto" = vslm.model for the chat-tuned checkpoint, vslm_raw.model for the raw one
                      # (you can also put a file name like "my_model.model")
 
@@ -42,15 +42,20 @@ def run_live(cmd):
     return proc.wait()
 
 os.chdir(REPO_DIR)
-sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.checkpoint")
-raw_ckpt = os.path.join(DRIVE_DIR, "vslm.checkpoint")
+sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.finished")
+if not os.path.exists(sft_ckpt):
+    sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.checkpoint")       # older runs
+raw_ckpt = os.path.join(DRIVE_DIR, "vslm.finished")
+for _alt in ("autosave/vslm.checkpoint", "vslm.checkpoint"):          # mid-training autosave / older runs
+    if not os.path.exists(raw_ckpt) and os.path.exists(os.path.join(DRIVE_DIR, _alt)):
+        raw_ckpt = os.path.join(DRIVE_DIR, _alt)
 
 if CKPT_FILE == "auto":
     if os.path.exists(sft_ckpt):
         ckpt, out = sft_ckpt, os.path.join(DRIVE_DIR, "vslm.model")
     elif os.path.exists(raw_ckpt):
         ckpt, out = raw_ckpt, os.path.join(DRIVE_DIR, "vslm_raw.model")
-        print("NOTE: no vslm_sft.checkpoint yet, so this exports the RAW pretrained checkpoint (not")
+        print("NOTE: no vslm_sft.finished yet, so this exports the RAW pretrained checkpoint (not")
         print("      chat-tuned). Saved as vslm_raw.model. Let cell 2 finish to get chat-tuned vslm.model.\n")
     else:
         ckpt = None

@@ -10,8 +10,36 @@ REPO_DIR = f"{CONTENT}/vslm"
 DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
 import os
+import signal
 import subprocess
 import sys
+
+def run_live(cmd):
+    """Run a command and show its output LIVE in this cell (Colab does not forward a child's output by itself).
+    Stop button: asks the child to save and exit, and keeps showing its output until it is done."""
+    import codecs
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    fd, dec, hits = proc.stdout.fileno(), codecs.getincrementaldecoder("utf-8")(errors="replace"), 0
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.write(dec.decode(chunk))
+            sys.stdout.flush()
+        except KeyboardInterrupt:
+            hits += 1
+            if hits == 1:
+                print("\n>>> Stop pressed: asking it to finish safely (a trainer saves its .checkpoint first). "
+                      "Press Stop again to force-kill.", flush=True)
+                proc.send_signal(signal.SIGINT)
+            else:
+                print("\n>>> Force-killing.", flush=True)
+                proc.kill()
+    sys.stdout.write(dec.decode(b"", final=True))
+    sys.stdout.flush()
+    return proc.wait()
 
 os.chdir(REPO_DIR)
 sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.checkpoint")
@@ -41,7 +69,7 @@ if ckpt is not None:
         cmd = [sys.executable, "vslm_engine.py", "--stage", "export", "--ckpt", ckpt, "--out_model", out,
                "--tok", os.path.join(DRIVE_DIR, "tok.json")]  # only used for old checkpoints without embedded tokenizer
         print("Converting", ckpt, "->", out, "\n", flush=True)
-        rc = subprocess.call(cmd)
+        rc = run_live(cmd)
         if rc == 0:
             print(f"\nDone: {out} ({os.path.getsize(out) / 1e6:.0f} MB).")
             print("Download it from Google Drive and open it with the `running engine` chat app.")

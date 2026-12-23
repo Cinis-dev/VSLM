@@ -237,7 +237,7 @@ What happens when you run it:
   step 1 and then every `SAMPLE_EVERY` steps. Set `SAMPLE_EVERY = 0` to turn samples off.
 - **Autosave:** the `.checkpoint` is saved to Google Drive every `SAVE_EVERY` steps, when `MAX_HOURS`
   is reached, when training finishes, and when you stop the cell (Stop button / Ctrl-C). It prints
-  `saving checkpoint ...` first, then `checkpoint saved: ...`. A save that gets interrupted mid-write is
+  a `=== CHECKPOINT ... ===` block, `checkpoint written locally ...`, then `checkpoint SAFE on Drive ...`. A save that gets interrupted mid-write is
   never corrupted (atomic write).
 - **When `STEPS` is reached:** it fine-tunes the model into the chat persona and writes
   `vslm.model` (chat-ready, about 0.5 GB) to Google Drive, then prints `DONE`.
@@ -251,18 +251,19 @@ Knobs at the top (only `STEPS` normally needs editing):
 | Setting | Default | Meaning |
 |---|---|---|
 | `STEPS` | `1000` | Total optimizer steps to train. Raise it later to train longer. |
-| `SAVE_EVERY` | `100` | Autosave the `.checkpoint` to Drive every N steps. |
-| `SAMPLE_EVERY` | `25` | Print a sample right after step 1, then every N training steps (`0` = off). Also printed at the last step and during fine-tuning. |
+| `SAVE_EVERY` | `50` | Autosave the `.checkpoint` to Drive every N steps (about 10-15 min on a T4). It is written to fast local disk first and copied to Drive in the background, so training does not wait for Drive. |
+| `SAMPLE_EVERY` | `20` | Print a sample right after step 1, then every N training steps (`0` = off). Also printed at the last step and during fine-tuning. |
 | `SAMPLE_PROMPT` | `"Once upon a time"` | Prompt for those samples: pretraining continues it as text, fine-tuning answers it as a chat message. |
 | `MAX_HOURS` | `0` | `0` = no limit; e.g. `10` = save and stop cleanly after 10 hours. |
 | `SIZE` | `"250m"` | `"250m"` (default), `"100m"` (faster, ~110M params), `"tiny"` (pipeline smoke test only). |
-| `COMPILE` | `True` | Try `torch.compile` on the GPU: one-time compile at start, faster steps afterwards. Falls back to normal training automatically if it fails. |
+| `COMPILE` | `False` | Opt-in `torch.compile`. It can make steps faster, but the first compile can take many minutes on Colab's 2 CPU cores (the cell prints `[alive]` lines meanwhile). Falls back to normal training if it fails. |
 | `SFT_WHEN` | `"finished"` | `"finished"` = fine-tune + write `vslm.model` when `STEPS` is reached; `"always"` = after every session; `"never"` = raw model only (`vslm_raw.model`). |
 
 Rough T4 timing (estimate, 250M size, 65536 tokens per step): originally about 16 seconds per step
 (1000 steps about 4.5 hours of pure training), plus about 30 minutes for the fine-tuning at the end.
-The faster defaults (bigger micro-batch when memory allows, optional `torch.compile`, smaller first shard)
-can make this quicker; watch the `tok/s` and `eta` printed in your own run. You can split it over as many
+The speed-ups (bigger micro-batch when memory allows, checkpoint copy to Drive in the background, data prep at
+lower CPU priority, smaller first shard, optional `torch.compile`) can make this quicker; watch the `tok/s`,
+`TFLOPs` and `eta` printed in your own run. You can split it over as many
 Colab sessions as you like; progress is kept on Drive.
 
 <!-- CELL2:START -->
@@ -271,15 +272,15 @@ Colab sessions as you like; progress is kept on Drive.
 # CELL 2 - TRAIN   (change STEPS below, then run this cell)
 # =============================================================================
 STEPS = 1000          # <-- CHANGE ME: total training steps. Resumable: raise it later to train longer.
-#                        Rough T4 speed: ~10-16 s per step (65536 tokens), depending on COMPILE.
+#                        Rough T4 speed: ~12-20 s per step (65536 tokens). 1000 steps = roughly 4-5 hours.
 #                        Saved progress is kept on Drive, so you can split it over many Colab sessions.
 
-SAVE_EVERY = 100      # auto-save the .checkpoint to Google Drive every N steps
-SAMPLE_EVERY = 25     # print a sample right after step 1, then every N steps (0 = off)
+SAVE_EVERY = 50       # save the .checkpoint to Google Drive every N steps (~10-15 min on a T4)
+SAMPLE_EVERY = 20     # print a sample right after step 1, then every N steps (0 = off)
 SAMPLE_PROMPT = "Once upon a time"   # prompt for that sample (fine-tuning answers it as a chat message instead)
 MAX_HOURS = 0         # 0 = no time limit; e.g. 10 = save & stop cleanly after 10 hours
 SIZE = "250m"         # "250m" (default) | "100m" (faster) | "tiny" (smoke test only)
-COMPILE = True        # let torch.compile optimize the model on the GPU (one-time compile, falls back if needed)
+COMPILE = False       # True = try torch.compile (can be faster, but the FIRST compile may take many minutes on Colab)
 SFT_WHEN = "finished" # "finished" = fine-tune + write vslm.model when STEPS is reached | "never" = raw only
 
 CONTENT = "/content"
@@ -288,11 +289,63 @@ SCRATCH_DIR = f"{CONTENT}/vslm_data"
 DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
 
+def run_live(cmd):
+    """Run a command and show its output LIVE in this cell (Colab does not forward a child's output by itself).
+    Stop button: asks the child to save and exit, and keeps showing its output until it is done."""
+    import codecs
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    fd, dec, hits = proc.stdout.fileno(), codecs.getincrementaldecoder("utf-8")(errors="replace"), 0
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.write(dec.decode(chunk))
+            sys.stdout.flush()
+        except KeyboardInterrupt:
+            hits += 1
+            if hits == 1:
+                print("\n>>> Stop pressed: asking it to finish safely (a trainer saves its .checkpoint first). "
+                      "Press Stop again to force-kill.", flush=True)
+                proc.send_signal(signal.SIGINT)
+            else:
+                print("\n>>> Force-killing.", flush=True)
+                proc.kill()
+    sys.stdout.write(dec.decode(b"", final=True))
+    sys.stdout.flush()
+    return proc.wait()
+
+
 os.chdir(REPO_DIR)
+
+# ---- quick check of the machine, so problems show up now and not after an hour
+print("=== CHECK ===")
+gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader"],
+                     capture_output=True, text=True).stdout.strip()
+print("GPU        :", gpu or "NONE FOUND -> Runtime > Change runtime type > T4 GPU, then run cell 1 again")
+print("Local disk : %.0f GB free" % (shutil.disk_usage(CONTENT).free / 1e9))
+if not os.path.isdir(f"{CONTENT}/drive/MyDrive"):
+    print("Google Drive is NOT mounted -> run cell 1 first (it mounts Drive).")
+else:
+    os.makedirs(DRIVE_DIR, exist_ok=True)
+    try:
+        open(os.path.join(DRIVE_DIR, ".write_test"), "w").write("ok")
+        os.remove(os.path.join(DRIVE_DIR, ".write_test"))
+        print("Drive      : OK, checkpoints go to", DRIVE_DIR, "(full log: train.log in the same folder)")
+    except OSError as e:
+        print("Drive      : NOT writable:", e)
+print("Plan       : %d steps, checkpoint every %d, sample every %d, torch.compile %s\n"
+      % (STEPS, SAVE_EVERY, SAMPLE_EVERY, "ON" if COMPILE else "off"))
+print("What you will see: first the data prep (tokenizer + first shard, ~5-10 min), then 'step ...' lines with")
+print("loss / speed / VRAM, a text sample after step 1, and a CHECKPOINT line every %d steps. If nothing new" % SAVE_EVERY)
+print("prints for 45 s you get an '[alive] ...' line, so silence never means 'stuck'.\n")
+
 extra = ["--compile"] if COMPILE else []
 cmd = [sys.executable, "-u", "vslm_engine.py", "--stage", "auto",
        "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
@@ -300,19 +353,9 @@ cmd = [sys.executable, "-u", "vslm_engine.py", "--stage", "auto",
        "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT] + extra + [
        "--max_hours", str(MAX_HOURS), "--sft_when", SFT_WHEN]
 print("Running:", " ".join(cmd), "\n", flush=True)
-proc = subprocess.Popen(cmd)
-try:
-    rc = proc.wait()
-except KeyboardInterrupt:
-    print("\nStop pressed: asking the trainer to save its .checkpoint ...", flush=True)
-    proc.send_signal(signal.SIGINT)
-    try:
-        rc = proc.wait(timeout=600)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        rc = proc.wait()
+rc = run_live(cmd)
 if rc != 0:
-    print(f"\nTraining process exited with code {rc}. Scroll up for the error.")
+    print(f"\nTraining process exited with code {rc}. Scroll up for the error (or read train.log on Drive).")
 ```
 <!-- CELL2:END -->
 
@@ -373,8 +416,36 @@ REPO_DIR = f"{CONTENT}/vslm"
 DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
 import os
+import signal
 import subprocess
 import sys
+
+def run_live(cmd):
+    """Run a command and show its output LIVE in this cell (Colab does not forward a child's output by itself).
+    Stop button: asks the child to save and exit, and keeps showing its output until it is done."""
+    import codecs
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    fd, dec, hits = proc.stdout.fileno(), codecs.getincrementaldecoder("utf-8")(errors="replace"), 0
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.write(dec.decode(chunk))
+            sys.stdout.flush()
+        except KeyboardInterrupt:
+            hits += 1
+            if hits == 1:
+                print("\n>>> Stop pressed: asking it to finish safely (a trainer saves its .checkpoint first). "
+                      "Press Stop again to force-kill.", flush=True)
+                proc.send_signal(signal.SIGINT)
+            else:
+                print("\n>>> Force-killing.", flush=True)
+                proc.kill()
+    sys.stdout.write(dec.decode(b"", final=True))
+    sys.stdout.flush()
+    return proc.wait()
 
 os.chdir(REPO_DIR)
 model_path = MODEL_FILE if os.path.isabs(MODEL_FILE) else os.path.join(DRIVE_DIR, MODEL_FILE)
@@ -386,7 +457,7 @@ cmd = [sys.executable, "vslm_engine.py", "--stage", "test", "--model", model_pat
 if INTERACTIVE:
     cmd.append("--interactive")
 print("Testing", model_path, "\n", flush=True)
-rc = subprocess.call(cmd)
+rc = run_live(cmd)
 if rc != 0:
     print("\nTest failed. Did you run cell 1 (mounts Drive and downloads the code) and cell 2 until it finished?")
     print("If training is not finished yet, cell 5 can export a .model from the current .checkpoint.")
@@ -498,8 +569,36 @@ REPO_DIR = f"{CONTENT}/vslm"
 DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
 import os
+import signal
 import subprocess
 import sys
+
+def run_live(cmd):
+    """Run a command and show its output LIVE in this cell (Colab does not forward a child's output by itself).
+    Stop button: asks the child to save and exit, and keeps showing its output until it is done."""
+    import codecs
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    fd, dec, hits = proc.stdout.fileno(), codecs.getincrementaldecoder("utf-8")(errors="replace"), 0
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.write(dec.decode(chunk))
+            sys.stdout.flush()
+        except KeyboardInterrupt:
+            hits += 1
+            if hits == 1:
+                print("\n>>> Stop pressed: asking it to finish safely (a trainer saves its .checkpoint first). "
+                      "Press Stop again to force-kill.", flush=True)
+                proc.send_signal(signal.SIGINT)
+            else:
+                print("\n>>> Force-killing.", flush=True)
+                proc.kill()
+    sys.stdout.write(dec.decode(b"", final=True))
+    sys.stdout.flush()
+    return proc.wait()
 
 os.chdir(REPO_DIR)
 sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.checkpoint")
@@ -529,7 +628,7 @@ if ckpt is not None:
         cmd = [sys.executable, "vslm_engine.py", "--stage", "export", "--ckpt", ckpt, "--out_model", out,
                "--tok", os.path.join(DRIVE_DIR, "tok.json")]  # only used for old checkpoints without embedded tokenizer
         print("Converting", ckpt, "->", out, "\n", flush=True)
-        rc = subprocess.call(cmd)
+        rc = run_live(cmd)
         if rc == 0:
             print(f"\nDone: {out} ({os.path.getsize(out) / 1e6:.0f} MB).")
             print("Download it from Google Drive and open it with the `running engine` chat app.")
@@ -645,7 +744,7 @@ and startup knobs: `--shard_tokens` (default 10M), `--first_shard_tokens` (defau
 | Cell 1 fails in `git clone` (exit code 128) or `Unable to read current working directory` | Replace Cell 1 (and Cell 4) with the current versions from this README/notebook and run Cell 1 again: it resets a deleted working directory to `/content`, replaces any leftover/broken `/content/vslm` folder, and falls back to a zip download if git fails. Cell 4 now leaves deleted folders before wiping them. |
 | `Google Drive is not mounted` | Run Cell 1 first (it mounts Drive), then Cell 2 again. |
 | Cell 2 says `nothing to train` | The checkpoint already reached `STEPS`. Raise `STEPS` to train further. |
-| Cell 2 seems stuck / no sample yet | Step lines print at least every ~25 seconds and show `next sample step N (~Xm)`; the first sample prints right after step 1. `[prep]` lines show data-prep progress while training waits for the first shard (the first shard is now small so training starts sooner). If the GPU does not support `torch.compile` it prints a warning and continues without it; out-of-memory falls back to a smaller micro-batch automatically. |
+| Cell 2 seems stuck / no sample yet | Cell 2 streams the trainer's output live. You should see a `=== CHECK ===` block (GPU, disk, Drive), then `[prep]` lines (tokenizer + first shard, ~5-10 min), then `step ...` lines (loss, tok/s, TFLOPs, GPU %, VRAM, `next sample` / `next checkpoint` countdowns), a text sample right after step 1, and a `CHECKPOINT` block every `SAVE_EVERY` steps. If nothing new prints for 45 s you get an `[alive] <phase> ...` line with VRAM. The same output is saved to `train.log` next to the checkpoint on Drive. High VRAM (about 10 GB on a T4) is normal: the trainer picks a bigger micro-batch when memory allows. |
 | Session died / Colab disconnected | Nothing is lost beyond the work since the last autosave. Run Cell 1 and Cell 2 again: it resumes from Drive. Lower `SAVE_EVERY` or set `MAX_HOURS` to lose less. |
 | `No checkpoint found` in Cell 5 | Run Cell 2 first, or check `CKPT_FILE`. Cell 5 only converts existing checkpoints. |
 | Cell 3 says the model file is missing | Finish Cell 2, or run Cell 5 to export the current checkpoint first. |

@@ -1,7 +1,8 @@
 # VSLM-1 - Step-by-step instructions (Google Colab + local chat)
 
-This file walks you through everything from zero to chatting with your model on your own computer.
-Every cell below is a plain Python cell: copy the whole cell into a Colab code cell and run it.
+VSLM-1 is a small looping large language model (LLM) built from scratch: its layer stack is run exactly
+twice with shared weights. This file walks you through everything from zero to chatting with your model
+on your own computer. Every cell below is a plain Python cell: copy the whole cell into a Colab code cell and run it.
 
 ## Open Colab
 

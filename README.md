@@ -1,10 +1,11 @@
 # VSLM-1 - Very Small Looping Model
 
-A language model written from scratch in PyTorch (no llama.cpp, no GGUF, no HuggingFace transformers).
-Its layers are **looped**: a stack of 17 layers (about 250M unique parameters) is run **exactly twice**
-with the same weights, so it computes like a 34-layer model. It is pretrained on web text
-(FineWeb-Edu), then fine-tuned to answer in broken-but-understandable alien-friend speech (no articles,
-no contractions, "very very good", questions end with ", question?").
+A small **looping large language model** (LLM) written from scratch in PyTorch (no llama.cpp, no GGUF,
+no HuggingFace transformers). Its layers are **looped**: a stack of 17 layers (about 250M unique
+parameters) is run **exactly twice** with the same weights, so it computes like a 34-layer model while
+storing only half of those weights. It is pretrained on web text (FineWeb-Edu) and then fine-tuned
+into a small chat model. The project is about building and training a compact looped LLM end to end:
+data prep, training, checkpoints, export and local chat.
 
 - **Train on Google Colab** with 5 copy-paste cells (or the ready-made notebook).
 - **Chat on your own computer** with the [`running engine`](running%20engine/README.md) folder or the
@@ -238,7 +239,7 @@ What happens when you run it:
 - **Autosave:** the mid-training autosave (`autosave/vslm.checkpoint` on Drive) is written every `SAVE_EVERY` steps. When training finishes, you press Stop, or `MAX_HOURS` is reached, the end state is saved as **`vslm.finished`** and the autosave is deleted. It prints
   a `=== CHECKPOINT ... ===` block, `checkpoint written locally ...`, then `checkpoint SAFE on Drive ...`. A save that gets interrupted mid-write is
   never corrupted (atomic write).
-- **When `STEPS` is reached:** it fine-tunes the model into the chat persona and writes
+- **When `STEPS` is reached:** it fine-tunes the model for chat and writes
   `vslm.model` (chat-ready, about 0.5 GB) to Google Drive, then prints `DONE`.
 - **Run it again:** if the checkpoint is already at `STEPS`, it does nothing (unless fine-tuning has
   not finished yet). If you raise `STEPS`, it resumes exactly where it stopped.
@@ -709,7 +710,7 @@ if ckpt is not None:
 | `vslm.finished` | ~3 GB | End state of training (finished or stopped): weights + optimizer + data position + tokenizer. Used to resume training. |
 | `autosave/vslm.checkpoint` | ~3 GB | Mid-training autosave; removed when `vslm.finished` is written. |
 | `vslm.finished.json` | tiny | Sidecar with step, config and data position (readable without loading the big file). |
-| `vslm_sft.finished` | ~1 GB | Fine-tuned (chat persona) state. Input for Cell 5. |
+| `vslm_sft.finished` | ~1 GB | Fine-tuned (chat) state. Input for Cell 5. |
 | `vslm_raw.model` | ~0.5 GB | Raw pretrained model without fine-tuning (only when SFT did not run). |
 | `sft_done.json` | tiny | Marker: fine-tuning for this step is already done (so re-running Cell 2 skips it). |
 | `tok.json`, `val.npy` | small | Tokenizer + validation data. Must stay next to the checkpoint to resume pretraining. |
@@ -763,8 +764,8 @@ Full details: [`running engine/README.md`](running%20engine/README.md).
 
 | File | What it is |
 |---|---|
-| `vslm_core.py` | The looping transformer (`VSLM`), KV cache, hand-written persona data. |
-| `vslm2.py` | Rewrites normal answers into VSLM-1 speech (`rockyfy`) and loads real Q&A data. |
+| `vslm_core.py` | The looping transformer (`VSLM`), KV cache, hand-written chat fine-tuning data. |
+| `vslm2.py` | Chat fine-tuning data: loads real Q&A data and applies the answer-style rewrite (`rockyfy`, see Notes and limits). |
 | `vslm_engine.py` | The engine: `auto`, `prep`, `train`, `sft`, `export`, `test`, `run`, `info`, `selftest`. |
 | `running engine/` | Local chat app for `.model` files (`chat.py`, `run_chat.bat`, `run_chat.sh`, README). |
 | `windows app/` | Tauri 2 Windows desktop app: drag/drop a folder, copies the `.model` into the app folder, chats in a window (`ui/`, `src-tauri/`, README). |
@@ -819,8 +820,12 @@ and startup knobs: `--shard_tokens` (default 10M), `--first_shard_tokens` (defau
 
 ## Notes and limits
 
-- The model is small and the chat persona is intentionally broken alien-friend English. It answers
+- The model is small (about 250M unique parameters), so expect simple answers and mistakes. It answers
   one message at a time and does not remember earlier turns.
+- The fine-tuning step in the current code still rewrites its training answers into a simplified,
+  article-free style (`rockyfy` in `vslm2.py`), so the chat model will still talk that way. Pretraining
+  and the architecture do not depend on it; to get plain English, the fine-tuning data code has to be
+  changed (not done yet).
 - The timing numbers for a T4 (originally about 16 s/step, fine-tuning about 30 min) are rough
   estimates; with `COMPILE = True` and the automatic larger micro-batch it can be faster. Watch the
   printed `tok/s` and `eta` lines for your own run.

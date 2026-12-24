@@ -342,6 +342,8 @@ class AsyncSaver:
             t1, tmp = time.time(), path + ".tmp"
             try:
                 shutil.copyfile(local, tmp)
+                if os.path.getsize(tmp) != size:
+                    raise OSError(f"copy is {os.path.getsize(tmp)} bytes, expected {size} (Drive hiccup?)")
                 os.replace(tmp, path)
                 write_json(sidecar_path, sidecar)
                 print(f"checkpoint SAFE on Drive {label}({size / 2**30:.2f} GiB, copy took {time.time() - t1:.0f}s): {path}",
@@ -840,9 +842,17 @@ def stage_train(args, device):
             now = time.time()
             if step == 1:
                 set_phase("training")
-            if now - t_log >= 25 or step == 1 or step % 10 == 0 or step == total_steps:
+            want_log = now - t_log >= 25 or step == 1 or step % 10 == 0 or step == total_steps
+            if want_log or step % save_every == 0:
+                lv = (loss_sum * args.accum / got).item()          # the only GPU sync per step, and only here
+                if not math.isfinite(lv):
+                    reason = "diverged"
+                    print(f"\nLOSS IS {lv} AT STEP {step}: training has blown up. Nothing was saved over your last good "
+                          f"checkpoint.", flush=True)
+                    break
+            if want_log:
                 rate = tok_log / max(now - t_log, 1e-9)
-                log_line(step, (loss_sum * args.accum / got).item(), rate, now)
+                log_line(step, lv, rate, now)
                 t_log, tok_log = now, 0
             if args.bench and step >= args.bench:
                 rate = tok_total / max(now - t0, 1e-9)
@@ -871,7 +881,9 @@ def stage_train(args, device):
         else:
             if stop["flag"] and step < total_steps:
                 reason = "stopped"
-        if final:
+        if reason == "diverged":
+            pass                                    # keep the last good autosave; never overwrite it with NaN weights
+        elif final:
             save(final)                             # finished / stopped / time limit: the end state -> .finished
             final_saved = True
         elif saved_pos != (step, reader.shard, reader.offset):
@@ -896,7 +908,10 @@ def stage_train(args, device):
         except OSError:
             pass
 
-    if reason == "finished":
+    if reason == "diverged":
+        print(f"training DIVERGED at step {step}. The last good checkpoint is untouched. Run cell 2 again to resume "
+              f"from it; if it blows up again, the learning rate is too high for this setup (--lr).", flush=True)
+    elif reason == "finished":
         print(f"training finished at step {step}/{total_steps}. Checkpoint saved to {final or args.ckpt}", flush=True)
     elif reason == "stopped":
         print(f"stopped by signal at step {step}/{total_steps}. Checkpoint saved to {final or args.ckpt}; run again to continue.",
@@ -1385,6 +1400,8 @@ def stage_auto(args, device):
                 torch.cuda.empty_cache()
 
         tok_path = os.path.join(P, "tok.json")
+        if status == "diverged":
+            raise SystemExit("Training diverged (loss became NaN/inf). Your last good checkpoint is safe; see the message above.")
         if status == "stopped":
             print("Stopped. Run cell 2 again to continue; nothing is lost.", flush=True)
             return

@@ -44,6 +44,7 @@ import os
 import random
 import signal
 import sys
+import threading
 import time
 import traceback
 
@@ -164,6 +165,203 @@ def atomic_save(obj, path):
                 os.remove(tmp)
             except OSError:
                 pass
+
+
+# ----------------------------------------------------------------------------
+# live visibility + faster checkpointing helpers (used by cell 2 / stage auto)
+# ----------------------------------------------------------------------------
+class _Tee:
+    """Wraps stdout/stderr: everything still goes to the screen, and a copy is appended to a log file
+    (on Drive in cell 2). Remembers when something was last printed so the heartbeat knows when it is quiet."""
+
+    def __init__(self, stream, path=None):
+        self._s, self._lock, self.last = stream, threading.Lock(), time.time()
+        self._f = None
+        if path:
+            try:
+                self._f = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+            except OSError:
+                self._f = None
+
+    def write(self, s):
+        with self._lock:
+            n = self._s.write(s)
+            if s:
+                self.last = time.time()
+            if self._f and s:
+                try:
+                    self._f.write(s.replace("\r", "\n") if "\r" in s else s)
+                except (OSError, ValueError):
+                    self._f = None
+            return n
+
+    def flush(self):
+        try:
+            self._s.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
+
+
+def vram_str():
+    """e.g. 'VRAM 9.8/15.0 GiB reserved (7.1 in use, peak 9.2)' - or '' without a CUDA GPU."""
+    try:
+        if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+            return ""
+        g = 2.0 ** 30
+        total = torch.cuda.get_device_properties(0).total_memory / g
+        return (f"VRAM {torch.cuda.memory_reserved() / g:.1f}/{total:.1f} GiB reserved "
+                f"({torch.cuda.memory_allocated() / g:.1f} in use, peak {torch.cuda.max_memory_allocated() / g:.1f})")
+    except Exception:
+        return ""
+
+
+def gpu_util():
+    try:
+        return int(torch.cuda.utilization())
+    except Exception:
+        return None
+
+
+PEAK_TFLOPS = (("H100", 989.0), ("A100", 312.0), ("L4", 121.0), ("T4", 65.0))   # dense fp16/bf16 tensor cores
+
+
+def flops_per_token(cfg):
+    """Training FLOPs per token (fwd+bwd = 6 x matmul params, plus attention scores)."""
+    d, L, loops, V, T = cfg["d"], cfg["layers"], cfg["loops"], cfg["vocab"], cfg["block"]
+    return 6 * (12 * d * d * L * loops + V * d) + 12 * L * loops * T * d
+
+
+def gpu_peak_tflops():
+    try:
+        name = torch.cuda.get_device_name(0)
+    except Exception:
+        return None, ""
+    for key, val in PEAK_TFLOPS:
+        if key in name:
+            return val, name
+    return None, name
+
+
+class Heartbeat(threading.Thread):
+    """Prints '[alive] <phase> ...' whenever nothing else was printed for a while, so a long silent phase
+    (tokenizer, first shard, torch.compile, saving) never looks like a hang."""
+
+    def __init__(self, tee, quiet=45.0, poll=5.0):
+        super().__init__(daemon=True)
+        self.tee, self.quiet, self.poll = tee, quiet, poll
+        self.phase, self.t_phase = "starting", time.time()
+        self._stop_evt = threading.Event()
+
+    def set_phase(self, phase):
+        self.phase, self.t_phase = phase, time.time()
+
+    def run(self):
+        while not self._stop_evt.wait(self.poll):
+            if time.time() - self.tee.last >= self.quiet:
+                extra = vram_str()
+                print(f"[alive] {self.phase} - {(time.time() - self.t_phase) / 60:.1f} min in this phase"
+                      f"{'  ' + extra if extra else ''}", flush=True)
+
+    def stop(self):
+        self._stop_evt.set()
+
+
+_HB = {"hb": None}
+
+
+def set_phase(phase):
+    if _HB["hb"] is not None:
+        _HB["hb"].set_phase(phase)
+
+
+def install_visibility(log_path=None, quiet=45.0):
+    """Tee stdout/stderr to a log file and start the heartbeat. Safe to call once per process."""
+    if _HB["hb"] is not None:
+        return _HB["hb"]
+    out = _Tee(sys.stdout, log_path)
+    sys.stdout = out
+    sys.stderr = _Tee(sys.stderr, None)
+    hb = Heartbeat(out, quiet)
+    hb.start()
+    _HB["hb"] = hb
+    if log_path:
+        print(f"[log] a copy of this output is saved to {log_path}", flush=True)
+    return hb
+
+
+class AsyncSaver:
+    """Checkpoints are written to fast local disk first (seconds), then copied to the slow destination
+    (Google Drive) by a background thread, so training is not blocked by Drive. The destination is replaced
+    atomically, and the sidecar .json is only written after the copy succeeded."""
+
+    def __init__(self, local_dir, force_async=False):
+        self.local_dir, self.thread, self.error, self.force_async = local_dir, None, None, force_async
+
+    def wait(self):
+        if self.thread is not None:
+            if self.thread.is_alive():
+                print("waiting for the previous checkpoint copy to finish ...", flush=True)
+            self.thread.join()
+            self.thread = None
+        if self.error:
+            print(f"WARNING: the last checkpoint copy FAILED: {self.error}. The next save will try again.", flush=True)
+            self.error = None
+            return False
+        return True
+
+    @staticmethod
+    def _same_fs(a, b):
+        try:
+            return os.stat(a).st_dev == os.stat(b).st_dev
+        except OSError:
+            return False
+
+    def save(self, obj, path, sidecar_path, sidecar, label=""):
+        self.wait()
+        path = os.path.abspath(path)
+        dest_dir = os.path.dirname(path) or "."
+        t0 = time.time()
+        if not self.force_async and self._same_fs(dest_dir, self.local_dir):
+            atomic_save(obj, path)
+            write_json(sidecar_path, sidecar)
+            print(f"checkpoint saved {label}({os.path.getsize(path) / 2**30:.2f} GiB in {time.time() - t0:.0f}s): {path}",
+                  flush=True)
+            return
+        os.makedirs(self.local_dir, exist_ok=True)
+        local = os.path.join(self.local_dir, os.path.basename(path) + ".local")
+        torch.save(obj, local)
+        size = os.path.getsize(local)
+        print(f"checkpoint written locally {label}({size / 2**30:.2f} GiB in {time.time() - t0:.0f}s); "
+              f"copying to {dest_dir} in the background - training continues", flush=True)
+
+        def work():
+            import shutil
+            t1, tmp = time.time(), path + ".tmp"
+            try:
+                shutil.copyfile(local, tmp)
+                os.replace(tmp, path)
+                write_json(sidecar_path, sidecar)
+                print(f"checkpoint SAFE on Drive {label}({size / 2**30:.2f} GiB, copy took {time.time() - t1:.0f}s): {path}",
+                      flush=True)
+            except Exception as e:                      # keep the local copy so nothing is lost
+                self.error = f"{type(e).__name__}: {e} (local copy kept at {local})"
+                return
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+            try:
+                os.remove(local)
+            except OSError:
+                pass
+
+        self.thread = threading.Thread(target=work, name="ckpt-copy")
+        self.thread.start()
 
 
 def load_file(path, device, fmt):
@@ -421,7 +619,7 @@ def stage_train(args, device):
     dtype, scaler, amp = amp_setup(device)
     ck, ck_meta = None, {}
     if args.resume:
-        ck = load_file(args.ckpt, device, CKPT_FMT)
+        ck = load_file(getattr(args, "resume_from", None) or args.ckpt, device, CKPT_FMT)
         if ck.get("stage") != "pretrain":
             raise SystemExit(f"{args.ckpt} is a '{ck.get('stage')}' checkpoint, not a pretrain one")
         cfg = ck["cfg"]                      # the checkpoint decides the architecture
@@ -449,7 +647,7 @@ def stage_train(args, device):
         model.load_state_dict(ck["state"])
         opt.load_state_dict(ck["opt"])
         state = ck["data"]
-        print(f"resumed from {args.ckpt}: step {state['step']}, shard {state['shard']}, "
+        print(f"resumed from {getattr(args, 'resume_from', None) or args.ckpt}: step {state['step']}, shard {state['shard']}, "
               f"offset {state['offset']}, {ck_meta.get('tokens_seen', 0)/1e6:.1f}M tokens seen", flush=True)
         del ck
     tps = args.micro * args.accum * cfg["block"]
@@ -495,10 +693,13 @@ def stage_train(args, device):
     info_path = "shards.json"
     t0, t_log, tok_log, tok_total = time.time(), time.time(), 0, 0
     saved_pos = None
+    saver = AsyncSaver(os.getcwd())             # fast local write, then a background copy to Drive
     model.train()
     step = int(state["step"])
 
-    def save():
+    final = getattr(args, "final_ckpt", None)       # cell 2: autosaves go to --ckpt, the end state to --final_ckpt
+
+    def save(final_path=None):
         nonlocal saved_pos
         info = json.loads(read_text(info_path)) if os.path.exists(info_path) else {}
         data = dict(step=step, shard=reader.shard, offset=reader.offset,
@@ -509,18 +710,24 @@ def stage_train(args, device):
                "state": model.state_dict(), "opt": opt.state_dict(), "data": data, "meta": meta}
         if tok_text:
             obj["tokenizer"] = tok_text
-        print(f"saving checkpoint at step {step} ({args.ckpt}) ...", flush=True)
-        atomic_save(obj, args.ckpt)
-        write_json(args.ckpt + ".json", dict(stage="pretrain", cfg=cfg, data=data, meta=meta))
+        target = final_path or args.ckpt
+        print(f"\n=== {'FINAL ' if final_path else ''}CHECKPOINT at step {step} (shard {reader.shard}, "
+              f"offset {reader.offset}) -> {target} ===", flush=True)
+        set_phase(f"saving checkpoint at step {step}")
+        os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+        saver.save(obj, target, target + ".json", dict(stage="pretrain", cfg=cfg, data=data, meta=meta),
+                   label=f"step {step} ")
+        set_phase("training")
         saved_pos = (step, reader.shard, reader.offset)
-        print(f"checkpoint saved: step {step}, shard {reader.shard}, offset {reader.offset} "
-              f"({args.ckpt})", flush=True)
 
     # Optional torch.compile: warm up once with the exact training shapes; any problem -> eager mode.
     net = model
     if getattr(args, "compile", False) and device == "cuda" and hasattr(torch, "compile"):
         tc = time.time()
-        print("torch.compile: compiling the model for this GPU (one-time, usually 30-90 s) ...", flush=True)
+        set_phase("torch.compile warm-up (first compile can take several minutes on Colab)")
+        print("torch.compile: compiling the model for this GPU. The first time this can take SEVERAL MINUTES "
+              "on Colab (only 2 CPU cores); '[alive]' lines will keep appearing. Turn COMPILE off in cell 2 to skip it.",
+              flush=True)
         try:
             cand = torch.compile(model)
             wx = torch.zeros(args.micro, cfg["block"], dtype=torch.long, device=device)
@@ -544,13 +751,34 @@ def stage_train(args, device):
         eta_s = f"{eta_min / 60:.1f}h" if eta_min >= 90 else f"{eta_min:.1f}m"
         msg = (f"step {step_no}/{total_steps}  loss {loss_val:.3f}  lr {lr_at(step_no):.2e}  "
                f"{rate:.0f} tok/s  elapsed {(now - t0) / 60:.1f}m  eta {eta_s}")
+        if device == "cuda":
+            tf = rate * fpt / 1e12
+            msg += f"  {tf:.1f} TFLOPs"
+            if peak:
+                msg += f" ({100 * tf / peak:.0f}% of {gname} peak)"
+            u = gpu_util()
+            if u is not None:
+                msg += f"  GPU {u}%"
+            v = vram_str()
+            if v:
+                msg += f"\n    {v}"
+        print(msg, flush=True)
+        notes = []
         if sample_every:
             ns = next_sample_step(step_no, total_steps, sample_every)
             if ns is not None:
-                nm = max(0.0, (ns - step_no) * tps / max(rate, 1) / 60)
-                msg += f"  next sample step {ns} (~{nm:.1f}m)"
-        print(msg, flush=True)
+                notes.append(f"next sample at step {ns} (~{max(0.0, (ns - step_no) * tps / max(rate, 1) / 60):.1f} min)")
+        nc = min(total_steps, (step_no // save_every + 1) * save_every)
+        notes.append(f"next checkpoint at step {nc} (~{max(0.0, (nc - step_no) * tps / max(rate, 1) / 60):.1f} min)")
+        print("    " + "  |  ".join(notes), flush=True)
 
+    fpt = flops_per_token(cfg)
+    peak, gname = gpu_peak_tflops() if device == "cuda" else (None, "")
+    if device == "cuda":
+        print(f"GPU: {gname}; model needs ~{fpt * tps / 1e12:.0f} TFLOP per step, so at the GPU's usable speed "
+              f"expect roughly {fpt * tps / 1e12 / max(0.3 * (peak or 20), 1):.0f}+ s per step.", flush=True)
+        print(f"checkpoint every {save_every} steps, written to {args.ckpt}", flush=True)
+    set_phase("waiting for the first training step")
     old = {}
     stop_sigs = [signal.SIGINT, getattr(signal, "SIGTERM", None), getattr(signal, "SIGBREAK", None)]
     try:
@@ -561,6 +789,7 @@ def stage_train(args, device):
         old = {}
 
     reason = "finished"
+    final_saved = False
     try:
         while step < total_steps and not stop["flag"]:
             while True:                         # retry this step with a smaller micro-batch after CUDA OOM
@@ -609,6 +838,8 @@ def stage_train(args, device):
             tok_log += step_tokens
             tok_total += step_tokens
             now = time.time()
+            if step == 1:
+                set_phase("training")
             if now - t_log >= 25 or step == 1 or step % 10 == 0 or step == total_steps:
                 rate = tok_log / max(now - t_log, 1e-9)
                 log_line(step, (loss_sum * args.accum / got).item(), rate, now)
@@ -628,7 +859,7 @@ def stage_train(args, device):
             if step % 500 == 0 or step == total_steps:
                 print(f"step {step}  VAL loss {evaluate(model, val, cfg['block'], args.micro, device, dtype, amp):.3f}",
                       flush=True)
-            if step % save_every == 0 or step == total_steps:
+            if step % save_every == 0 or (step == total_steps and not final):
                 save()
             if args.max_hours and (time.time() - t0) > args.max_hours * 3600:
                 print(f"max_hours ({args.max_hours}) reached, saving and stopping (run again to resume)", flush=True)
@@ -640,19 +871,38 @@ def stage_train(args, device):
         else:
             if stop["flag"] and step < total_steps:
                 reason = "stopped"
-        if saved_pos != (step, reader.shard, reader.offset):
+        if final:
+            save(final)                             # finished / stopped / time limit: the end state -> .finished
+            final_saved = True
+        elif saved_pos != (step, reader.shard, reader.offset):
             save()
     finally:
         for sig, h in old.items():
             signal.signal(sig, h)
+        if not saver.wait():
+            final_saved = False
+            print("WARNING: the final checkpoint may not be on Drive. Check the message above before closing Colab.",
+                  flush=True)
+    if final and final_saved:                       # the mid-training autosave is obsolete now
+        keep = {os.path.abspath(final), os.path.abspath(final) + ".json"}
+        for f in (args.ckpt, args.ckpt + ".json"):
+            if os.path.exists(f) and os.path.abspath(f) not in keep:
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        try:
+            os.rmdir(os.path.dirname(os.path.abspath(args.ckpt)))     # the autosave folder, if now empty
+        except OSError:
+            pass
 
     if reason == "finished":
-        print(f"training finished at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}", flush=True)
+        print(f"training finished at step {step}/{total_steps}. Checkpoint saved to {final or args.ckpt}", flush=True)
     elif reason == "stopped":
-        print(f"stopped by signal at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}; run again to continue.",
+        print(f"stopped by signal at step {step}/{total_steps}. Checkpoint saved to {final or args.ckpt}; run again to continue.",
               flush=True)
     elif reason == "time":
-        print(f"stopped after {args.max_hours}h at step {step}/{total_steps}. Checkpoint saved to {args.ckpt}; "
+        print(f"stopped after {args.max_hours}h at step {step}/{total_steps}. Checkpoint saved to {final or args.ckpt}; "
               f"run again to continue.", flush=True)
     elif reason == "no_data":
         print(f"WARNING: data ran out at step {step}/{total_steps}. Checkpoint saved; run again to continue "
@@ -783,6 +1033,7 @@ def stage_sft(args, device):
     model.train()
     sample_every = max(0, int(getattr(args, "sampleevery", 0) or 0))
     sample_prompt = (getattr(args, "sampleprompt", "") or "").strip() or "Once upon a time"
+    set_phase("chat fine-tuning (SFT)")
     if sample_every:
         print(f"chat samples: right after SFT step 1, then every {sample_every} SFT steps (and at the last step); "
               f"prompt {sample_prompt!r} -> VSLM-1 answer (max {max(1, min(int(args.max_new), 80))} new tokens)",
@@ -837,7 +1088,7 @@ def stage_sft(args, device):
                 _, vl = model(vx, vy)
             model.train()
             print(f"[sft] step {step + 1}/{args.sft_steps}  train {tot.item() * args.accum:.3f}  val {vl.item():.3f}  "
-                  f"{time.time()-t0:.0f}s", flush=True)
+                  f"{time.time()-t0:.0f}s  {vram_str()}", flush=True)
         if sample_every and (step == 0 or (step + 1) % sample_every == 0 or step == args.sft_steps - 1):
             try:
                 training_sample(model, tok, sample_prompt, device, args, raw=False,
@@ -967,10 +1218,54 @@ def stage_info(args, device):
 def _print_done(P):
     print(f"\nDONE. Files in {P}:\n"
           f"  vslm.model            chat-ready, fp16, tokenizer inside  <- download this one\n"
-          f"  vslm.checkpoint       pretraining state (resumable; raise STEPS to train further)\n"
-          f"  vslm_sft.checkpoint   fine-tuned state\n"
+          f"  vslm.finished         pretraining state (resumable; raise STEPS to train further)\n"
+          f"  vslm_sft.finished     fine-tuned state\n"
           f"  tok.json, val.npy     tokenizer + validation data (needed to resume pretraining)\n"
           f"Next: test it with cell 3, or download vslm.model and chat locally with `running engine`.", flush=True)
+
+
+def pick_resume(paths):
+    """Of the given checkpoint paths that exist, return (path, step) for the one furthest along (by its
+    .json sidecar). Ties go to the earlier path in the list. None if none exist."""
+    best = None
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            st = int(json.loads(read_text(p + ".json"))["data"]["step"])
+        except (OSError, ValueError, KeyError):
+            raise SystemExit(f"{p} exists but {p}.json is missing or unreadable, so the data position is unknown. "
+                             f"Run cell 4 to reset and start over.")
+        if best is None or st > best[1]:
+            best = (p, st)
+    return best
+
+
+class PrepRelay(threading.Thread):
+    """Shows the background data-prep's newest progress line in the cell output, every `interval` seconds
+    (only when it changed). Without this, prep progress is invisible while training is running."""
+
+    def __init__(self, path, interval=7.0):
+        super().__init__(daemon=True)
+        self.path, self.interval, self._evt, self._last = path, interval, threading.Event(), None
+        self._t = 0.0
+
+    def run(self):
+        while not self._evt.wait(1.0):
+            if time.time() - self._t < self.interval:
+                continue
+            try:
+                lines = [l.split("\r")[-1].strip() for l in read_text(self.path).splitlines() if l.strip()]
+            except OSError:
+                continue
+            msg = lines[-1] if lines else "starting (downloading dataset / training tokenizer) ..."
+            if msg != self._last:
+                print(f"[prep] {msg}", flush=True)
+                self._last = msg
+            self._t = time.time()
+
+    def stop(self):
+        self._evt.set()
 
 
 def stage_auto(args, device):
@@ -989,9 +1284,12 @@ def stage_auto(args, device):
     cwd0 = os.getcwd()
     os.chdir(D)
     try:
-        ckpt = os.path.join(P, "vslm.checkpoint")
+        autosave = os.path.join(P, "autosave", "vslm.checkpoint")     # mid-training saves
+        final_ck = os.path.join(P, "vslm.finished")                    # written when training ends or is stopped
+        found = pick_resume([autosave, final_ck, os.path.join(P, "vslm.checkpoint")])   # last one: older runs
+        ckpt = found[0] if found else final_ck
         side = ckpt + ".json"
-        sft_ckpt = os.path.join(P, "vslm_sft.checkpoint")
+        sft_ckpt = os.path.join(P, "vslm_sft.finished")
         marker = os.path.join(P, "sft_done.json")
         model_path = os.path.join(P, "vslm.model")
         for f in glob.glob("shard_*") + ["prep_done.txt", "shards.json", "prep.log", "prep_failed.txt",
@@ -999,7 +1297,7 @@ def stage_auto(args, device):
             if os.path.exists(f):
                 os.remove(f)
 
-        resume = os.path.exists(ckpt)
+        resume = found is not None
         start_doc, start_shard, status, sc = 0, 0, None, None
         if resume:
             if not os.path.exists(side):
@@ -1023,8 +1321,9 @@ def stage_auto(args, device):
                 status = "finished"
         else:
             print("NEW RUN (no checkpoint in the persist folder). Cleaning old artifacts there ...", flush=True)
-            for f in ("vslm.checkpoint.json", "vslm_sft.checkpoint", "vslm.model", "vslm_raw.model",
-                      "sft_done.json", "tok.json", "val.npy"):
+            for f in ("vslm.checkpoint.json", "vslm_sft.checkpoint", "vslm.finished", "vslm.finished.json",
+                      "vslm_sft.finished", "vslm.model", "vslm_raw.model", "sft_done.json", "tok.json", "val.npy",
+                      os.path.join("autosave", "vslm.checkpoint"), os.path.join("autosave", "vslm.checkpoint.json")):
                 p = os.path.join(P, f)
                 if os.path.exists(p):
                     os.remove(p)
@@ -1046,29 +1345,36 @@ def stage_auto(args, device):
             if args.data_files:
                 cmd += ["--data_files", args.data_files]
             logf = open("prep.log", "a", encoding="utf-8")
+            if shutil.which("nice"):      # Colab has only 2 CPU cores: keep prep from starving the training loop
+                cmd = ["nice", "-n", "10"] + cmd
             proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
+            relay = PrepRelay("prep.log", interval=7.0)
+            relay.start()
             try:
                 first = f"shard_{start_shard:04d}.done"
-                last_msg = 0.0
                 print("Starting data prep in the background; training begins as soon as the first shard is ready.",
                       flush=True)
+                set_phase("preparing data: downloading text + training the tokenizer + first shard")
                 while not os.path.exists(first):
                     if proc.poll() is not None:
                         logf.flush()
                         print(read_text("prep.log")[-3000:])
                         raise SystemExit("data prep failed, see the log above")
-                    if time.time() - last_msg > 7:           # show prep progress while training waits
-                        lines = [l for l in read_text("prep.log").splitlines() if l.strip()]
-                        print(f"[prep] {lines[-1] if lines else 'starting (downloading dataset / training tokenizer) ...'}",
-                              flush=True)
-                        last_msg = time.time()
                     time.sleep(1.5)
+                relay.interval = 120.0                       # during training: a prep progress line every ~2 min
+                set_phase("starting training")
                 for f in ("tok.json", "val.npy"):
                     shutil.copy(f, os.path.join(P, f))
                 a = argparse.Namespace(**vars(args))
-                a.ckpt, a.resume, a.start_shard, a.tok = ckpt, resume, start_shard, "tok.json"
+                a.ckpt, a.final_ckpt, a.resume, a.start_shard, a.tok = autosave, final_ck, resume, start_shard, "tok.json"
+                a.resume_from = ckpt if resume else None
                 status = stage_train(a, device)
+                ckpt, side = final_ck, final_ck + ".json"      # the end state of this run
+                for old_f in (os.path.join(P, "vslm.checkpoint"), os.path.join(P, "vslm.checkpoint.json")):
+                    if os.path.exists(old_f) and os.path.exists(final_ck + ".json"):   # superseded older-run file
+                        os.remove(old_f)
             finally:
+                relay.stop()
                 proc.terminate()
                 try:
                     proc.wait(timeout=30)
@@ -1088,6 +1394,9 @@ def stage_auto(args, device):
             return
         if status == "bench":
             return
+        if args.sft_when == "defer":      # cell 2 asks 'continue training?' first and fine-tunes at the very end
+            print(f"\nTraining is saved as {ckpt}. Fine-tuning is postponed.", flush=True)
+            return
         want_sft = (status == "finished" and args.sft_when != "never") or (status == "time" and args.sft_when == "always")
         if want_sft:
             cur_step = int(json.loads(read_text(side))["data"]["step"])
@@ -1099,6 +1408,7 @@ def stage_auto(args, device):
             s = argparse.Namespace(**vars(args))
             s.ckpt, s.tok = ckpt, tok_path
             s.out_ckpt, s.out_model = sft_ckpt, model_path
+            set_phase("chat fine-tuning (SFT): loading data")
             try:
                 stage_sft(s, device)
             except KeyboardInterrupt:
@@ -1168,6 +1478,25 @@ def stage_selftest(args, device):
         assert not is_sample_step(50, 1000, 100)
         print("ok: sample schedule (right after step 1, then every N, last step)", flush=True)
 
+        # ---- live-output helpers + background checkpoint copy
+        import io
+        buf, tee_path = io.StringIO(), "tee.log"
+        tee = _Tee(buf, tee_path)
+        tee.write("hello\r\n")
+        tee.write("[alive] test\n")
+        tee._f.close()
+        assert buf.getvalue() == "hello\r\n[alive] test\n" and "[alive] test" in read_text(tee_path), buf.getvalue()
+        assert flops_per_token(dict(d=1024, layers=17, loops=2, vocab=32768, block=512)) > 1e9
+        os.makedirs("slow_dest", exist_ok=True)
+        sv = AsyncSaver(os.path.join(tmp, "local_stage"), force_async=True)
+        sv.save({"a": torch.ones(3)}, "slow_dest/x.checkpoint", "slow_dest/x.checkpoint.json", {"ok": 1}, label="test ")
+        assert sv.wait()
+        assert torch.load("slow_dest/x.checkpoint", weights_only=True)["a"].sum().item() == 3
+        assert json.loads(read_text("slow_dest/x.checkpoint.json")) == {"ok": 1}
+        assert sorted(os.listdir("slow_dest")) == ["x.checkpoint", "x.checkpoint.json"], os.listdir("slow_dest")
+        assert os.listdir("local_stage") == [], os.listdir("local_stage")
+        print("ok: log tee + background checkpoint copy (atomic, sidecar written after the copy)", flush=True)
+
         # ---- step-driven training
         b = argparse.Namespace(**vars(args))
         b.size, b.vocab, b.block, b.loops = "tiny", tok.get_vocab_size(), 64, 2
@@ -1196,6 +1525,17 @@ def stage_selftest(args, device):
         assert ck["meta"]["warmup_steps"] == 3, ck["meta"]      # warmup kept from the first run
         del ck
         print("ok: resume continued from step 30 to step 60 (same warmup)", flush=True)
+
+        # ---- cell-2 style: autosaves in their own folder, end state in <name>.finished
+        c = argparse.Namespace(**vars(b))
+        c.ckpt, c.final_ckpt, c.resume_from, c.resume, c.steps = "auto_dir/t.checkpoint", "t.finished", "t.checkpoint", True, 70
+        assert stage_train(c, device) == "finished"
+        assert os.path.exists("t.finished") and os.path.exists("t.finished.json")
+        assert not os.path.exists("auto_dir"), "autosave folder should be gone after the final save"
+        assert load_file("t.finished", "cpu", CKPT_FMT)["data"]["step"] == 70
+        assert pick_resume(["auto_dir/t.checkpoint", "t.finished", "t.checkpoint"]) == ("t.finished", 70)
+        assert pick_resume(["nope1", "nope2"]) is None
+        print("ok: autosaves go to their own folder, the end state is saved as .finished, resume picks the newest", flush=True)
 
         # ---- sft
         s = argparse.Namespace(**vars(b))
@@ -1277,8 +1617,9 @@ def main():
     ap.add_argument("--persist", default="/content/drive/MyDrive/vslm",
                     help="auto: folder that survives (Google Drive): checkpoint, tokenizer, val.npy, .model")
     ap.add_argument("--datadir", default="/content/vslm_data", help="auto: local scratch for token shards")
-    ap.add_argument("--sft_when", choices=["finished", "always", "never"], default="finished",
-                    help="auto: fine-tune + write vslm.model when training finished / after every session / never")
+    ap.add_argument("--sft_when", choices=["finished", "always", "never", "defer"], default="finished",
+                    help="auto: fine-tune + write vslm.model when training finished / after every session / never "
+                         "(defer = neither now; cell 2 fine-tunes after you decline to train further)")
     ap.add_argument("--persona_only", action="store_true", help="sft: skip the HuggingFace Q&A data (offline test)")
     ap.add_argument("--prompts", default="", help="test: prompts separated by ||")
     ap.add_argument("--interactive", action="store_true", help="test: then keep asking for prompts")
@@ -1337,11 +1678,27 @@ def main():
     ap.add_argument("--persona", type=int, default=12000)
     ap.add_argument("--sft_lr", type=float, default=4e-5)
     ap.add_argument("--seed", type=int, default=1337)
+    ap.add_argument("--no_log_file", action="store_true", help="auto: do not write train.log next to the checkpoint")
     args = ap.parse_args()
+    if sys.platform.startswith("linux"):      # less fragmentation => larger micro-batches fit, fewer OOM retries
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+    if args.stage in ("auto", "train", "sft", "export", "selftest"):
+        log_path = None
+        if args.stage == "auto" and not args.no_log_file:
+            try:
+                os.makedirs(args.persist, exist_ok=True)
+                log_path = os.path.join(args.persist, "train.log")
+            except OSError:
+                log_path = None
+        install_visibility(log_path)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print("device", device, flush=True)
+    print("device", device, f"({torch.cuda.get_device_name(0)})" if device == "cuda" else "", flush=True)
     stages = {"prep": lambda: stage_prep(args), "train": lambda: stage_train(args, device),
               "sft": lambda: stage_sft(args, device), "export": lambda: stage_export(args, device),
               "run": lambda: stage_run(args, device), "info": lambda: stage_info(args, device),

@@ -1,10 +1,11 @@
 # VSLM-1 - Very Small Looping Model
 
-A language model written from scratch in PyTorch (no llama.cpp, no GGUF, no HuggingFace transformers).
-Its layers are **looped**: a stack of 17 layers (about 250M unique parameters) is run **exactly twice**
-with the same weights, so it computes like a 34-layer model. It is pretrained on web text
-(FineWeb-Edu), then fine-tuned to answer in broken-but-understandable alien-friend speech (no articles,
-no contractions, "very very good", questions end with ", question?").
+A small **looping large language model** (LLM) written from scratch in PyTorch (no llama.cpp, no GGUF,
+no HuggingFace transformers). Its layers are **looped**: a stack of 17 layers (about 250M unique
+parameters) is run **exactly twice** with the same weights, so it computes like a 34-layer model while
+storing only half of those weights. It is pretrained on web text (FineWeb-Edu) and then fine-tuned
+into a small chat model. The project is about building and training a compact looped LLM end to end:
+data prep, training, checkpoints, export and local chat.
 
 - **Train on Google Colab** with 5 copy-paste cells (or the ready-made notebook).
 - **Chat on your own computer** with the [`running engine`](running%20engine/README.md) folder or the
@@ -235,11 +236,10 @@ What happens when you run it:
   continues it with (up to 80 new tokens, does not affect training). During the fine-tuning at the end
   it prints a `CHAT SAMPLE` block (`you> ...` / `VSLM-1> ...`) for the same prompt, also right after SFT
   step 1 and then every `SAMPLE_EVERY` steps. Set `SAMPLE_EVERY = 0` to turn samples off.
-- **Autosave:** the `.checkpoint` is saved to Google Drive every `SAVE_EVERY` steps, when `MAX_HOURS`
-  is reached, when training finishes, and when you stop the cell (Stop button / Ctrl-C). It prints
-  `saving checkpoint ...` first, then `checkpoint saved: ...`. A save that gets interrupted mid-write is
+- **Autosave:** the mid-training autosave (`autosave/vslm.checkpoint` on Drive) is written every `SAVE_EVERY` steps. When training finishes, you press Stop, or `MAX_HOURS` is reached, the end state is saved as **`vslm.finished`** and the autosave is deleted. It prints
+  a `=== CHECKPOINT ... ===` block, `checkpoint written locally ...`, then `checkpoint SAFE on Drive ...`. A save that gets interrupted mid-write is
   never corrupted (atomic write).
-- **When `STEPS` is reached:** it fine-tunes the model into the chat persona and writes
+- **When `STEPS` is reached:** it fine-tunes the model for chat and writes
   `vslm.model` (chat-ready, about 0.5 GB) to Google Drive, then prints `DONE`.
 - **Run it again:** if the checkpoint is already at `STEPS`, it does nothing (unless fine-tuning has
   not finished yet). If you raise `STEPS`, it resumes exactly where it stopped.
@@ -251,18 +251,19 @@ Knobs at the top (only `STEPS` normally needs editing):
 | Setting | Default | Meaning |
 |---|---|---|
 | `STEPS` | `1000` | Total optimizer steps to train. Raise it later to train longer. |
-| `SAVE_EVERY` | `100` | Autosave the `.checkpoint` to Drive every N steps. |
-| `SAMPLE_EVERY` | `25` | Print a sample right after step 1, then every N training steps (`0` = off). Also printed at the last step and during fine-tuning. |
+| `SAVE_EVERY` | `50` | Autosave `autosave/vslm.checkpoint` to Drive every N steps (about 10-15 min on a T4). It is written to fast local disk first and copied to Drive in the background, so training does not wait for Drive. |
+| `SAMPLE_EVERY` | `20` | Print a sample right after step 1, then every N training steps (`0` = off). Also printed at the last step and during fine-tuning. |
 | `SAMPLE_PROMPT` | `"Once upon a time"` | Prompt for those samples: pretraining continues it as text, fine-tuning answers it as a chat message. |
 | `MAX_HOURS` | `0` | `0` = no limit; e.g. `10` = save and stop cleanly after 10 hours. |
 | `SIZE` | `"250m"` | `"250m"` (default), `"100m"` (faster, ~110M params), `"tiny"` (pipeline smoke test only). |
-| `COMPILE` | `True` | Try `torch.compile` on the GPU: one-time compile at start, faster steps afterwards. Falls back to normal training automatically if it fails. |
+| `COMPILE` | `False` | Opt-in `torch.compile`. It can make steps faster, but the first compile can take many minutes on Colab's 2 CPU cores (the cell prints `[alive]` lines meanwhile). Falls back to normal training if it fails. |
 | `SFT_WHEN` | `"finished"` | `"finished"` = fine-tune + write `vslm.model` when `STEPS` is reached; `"always"` = after every session; `"never"` = raw model only (`vslm_raw.model`). |
 
 Rough T4 timing (estimate, 250M size, 65536 tokens per step): originally about 16 seconds per step
 (1000 steps about 4.5 hours of pure training), plus about 30 minutes for the fine-tuning at the end.
-The faster defaults (bigger micro-batch when memory allows, optional `torch.compile`, smaller first shard)
-can make this quicker; watch the `tok/s` and `eta` printed in your own run. You can split it over as many
+The speed-ups (bigger micro-batch when memory allows, checkpoint copy to Drive in the background, data prep at
+lower CPU priority, smaller first shard, optional `torch.compile`) can make this quicker; watch the `tok/s`,
+`TFLOPs` and `eta` printed in your own run. You can split it over as many
 Colab sessions as you like; progress is kept on Drive.
 
 <!-- CELL2:START -->
@@ -271,15 +272,16 @@ Colab sessions as you like; progress is kept on Drive.
 # CELL 2 - TRAIN   (change STEPS below, then run this cell)
 # =============================================================================
 STEPS = 1000          # <-- CHANGE ME: total training steps. Resumable: raise it later to train longer.
-#                        Rough T4 speed: ~10-16 s per step (65536 tokens), depending on COMPILE.
+#                        Rough T4 speed: ~12-20 s per step (65536 tokens). 1000 steps = roughly 4-5 hours.
 #                        Saved progress is kept on Drive, so you can split it over many Colab sessions.
 
-SAVE_EVERY = 100      # auto-save the .checkpoint to Google Drive every N steps
-SAMPLE_EVERY = 25     # print a sample right after step 1, then every N steps (0 = off)
+SAVE_EVERY = 50       # autosave a .checkpoint (Drive folder 'autosave') every N steps (~10-15 min on a T4).
+#                        When training finishes or you stop it, the end state is saved as vslm.finished.
+SAMPLE_EVERY = 20     # print a sample right after step 1, then every N steps (0 = off)
 SAMPLE_PROMPT = "Once upon a time"   # prompt for that sample (fine-tuning answers it as a chat message instead)
 MAX_HOURS = 0         # 0 = no time limit; e.g. 10 = save & stop cleanly after 10 hours
 SIZE = "250m"         # "250m" (default) | "100m" (faster) | "tiny" (smoke test only)
-COMPILE = True        # let torch.compile optimize the model on the GPU (one-time compile, falls back if needed)
+COMPILE = False       # True = try torch.compile (can be faster, but the FIRST compile may take many minutes on Colab)
 SFT_WHEN = "finished" # "finished" = fine-tune + write vslm.model when STEPS is reached | "never" = raw only
 
 CONTENT = "/content"
@@ -287,32 +289,131 @@ REPO_DIR = f"{CONTENT}/vslm"
 SCRATCH_DIR = f"{CONTENT}/vslm_data"
 DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
+import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 
+def run_live(cmd):
+    """Run a command and show its output LIVE in this cell (Colab does not forward a child's output by itself).
+    Stop button: asks the child to save and exit, and keeps showing its output until it is done."""
+    import codecs
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    fd, dec, hits = proc.stdout.fileno(), codecs.getincrementaldecoder("utf-8")(errors="replace"), 0
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.write(dec.decode(chunk))
+            sys.stdout.flush()
+        except KeyboardInterrupt:
+            hits += 1
+            if hits == 1:
+                print("\n>>> Stop pressed: asking it to finish safely (a trainer saves its .checkpoint first). "
+                      "Press Stop again to force-kill.", flush=True)
+                proc.send_signal(signal.SIGINT)
+            else:
+                print("\n>>> Force-killing.", flush=True)
+                proc.kill()
+    sys.stdout.write(dec.decode(b"", final=True))
+    sys.stdout.flush()
+    return proc.wait()
+
+
 os.chdir(REPO_DIR)
-extra = ["--compile"] if COMPILE else []
-cmd = [sys.executable, "-u", "vslm_engine.py", "--stage", "auto",
-       "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
-       "--size", SIZE, "--steps", str(STEPS), "--save_every", str(SAVE_EVERY),
-       "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT] + extra + [
-       "--max_hours", str(MAX_HOURS), "--sft_when", SFT_WHEN]
-print("Running:", " ".join(cmd), "\n", flush=True)
-proc = subprocess.Popen(cmd)
-try:
-    rc = proc.wait()
-except KeyboardInterrupt:
-    print("\nStop pressed: asking the trainer to save its .checkpoint ...", flush=True)
-    proc.send_signal(signal.SIGINT)
+
+# ---- quick check of the machine, so problems show up now and not after an hour
+print("=== CHECK ===")
+gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader"],
+                     capture_output=True, text=True).stdout.strip()
+print("GPU        :", gpu or "NONE FOUND -> Runtime > Change runtime type > T4 GPU, then run cell 1 again")
+print("Local disk : %.0f GB free" % (shutil.disk_usage(CONTENT).free / 1e9))
+if not os.path.isdir(f"{CONTENT}/drive/MyDrive"):
+    print("Google Drive is NOT mounted -> run cell 1 first (it mounts Drive).")
+else:
+    os.makedirs(DRIVE_DIR, exist_ok=True)
     try:
-        rc = proc.wait(timeout=600)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        rc = proc.wait()
-if rc != 0:
-    print(f"\nTraining process exited with code {rc}. Scroll up for the error.")
+        open(os.path.join(DRIVE_DIR, ".write_test"), "w").write("ok")
+        os.remove(os.path.join(DRIVE_DIR, ".write_test"))
+        print("Drive      : OK, checkpoints go to", DRIVE_DIR, "(full log: train.log in the same folder)")
+    except OSError as e:
+        print("Drive      : NOT writable:", e)
+print("Plan       : %d steps, checkpoint every %d, sample every %d, torch.compile %s\n"
+      % (STEPS, SAVE_EVERY, SAMPLE_EVERY, "ON" if COMPILE else "off"))
+print("What you will see: first the data prep (tokenizer + first shard, ~5-10 min), then 'step ...' lines with")
+print("loss / speed / VRAM, a text sample after step 1, and a CHECKPOINT line every %d steps. If nothing new" % SAVE_EVERY)
+print("prints for 45 s you get an '[alive] ...' line, so silence never means 'stuck'.\n")
+
+extra = ["--compile"] if COMPILE else []
+
+
+def engine_cmd(steps, sft_when):
+    return [sys.executable, "-u", "vslm_engine.py", "--stage", "auto",
+            "--persist", DRIVE_DIR, "--datadir", SCRATCH_DIR,
+            "--size", SIZE, "--steps", str(steps), "--save_every", str(SAVE_EVERY),
+            "--sampleevery", str(SAMPLE_EVERY), "--sampleprompt", SAMPLE_PROMPT] + extra + [
+            "--max_hours", str(MAX_HOURS), "--sft_when", sft_when]
+
+
+def saved_step():
+    """Step of the newest saved checkpoint on Drive (None = nothing saved yet)."""
+    best = None
+    for name in ("autosave/vslm.checkpoint", "vslm.finished", "vslm.checkpoint"):
+        try:
+            with open(os.path.join(DRIVE_DIR, name + ".json")) as f:
+                st = int(json.load(f)["data"]["step"])
+            best = st if best is None else max(best, st)
+        except (OSError, ValueError, KeyError):
+            pass
+    return best
+
+
+def ask(question):
+    try:
+        return input(question).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return "n"
+
+
+# "finished" = the chat fine-tuning is postponed until you answer N below (so it does not run on every extension)
+sft_now = "defer" if SFT_WHEN == "finished" else SFT_WHEN
+target = STEPS
+while True:
+    cmd = engine_cmd(target, sft_now)
+    print("Running:", " ".join(cmd), "\n", flush=True)
+    rc = run_live(cmd)
+    if rc != 0:
+        print(f"\nTraining process exited with code {rc}. Scroll up for the error (or read train.log on Drive).")
+        break
+    seen = saved_step()
+    if seen is None:
+        break
+    done = seen >= target
+    print("\n" + "=" * 70)
+    print(("TRAINING FINISHED at step %d." % seen) if done else
+          ("TRAINING STOPPED at step %d of %d." % (seen, target)))
+    print("Your checkpoint: %s/vslm.finished" % DRIVE_DIR)
+    print("=" * 70)
+    if ask("Continue training? (y/n): ") not in ("y", "yes"):
+        if done and SFT_WHEN == "finished":
+            print("\nOK. Now making the chat model (fine-tuning) ...\n", flush=True)
+            rc = run_live(engine_cmd(seen, "finished"))
+        elif not done:
+            print("\nOK. Run this cell again any time to continue from the saved checkpoint.")
+        break
+    default = 0 if done else target - seen
+    while True:
+        raw = ask("How many more steps? " + (f"(Enter = {default}, up to the planned {target}) " if default else ""))
+        raw = raw or (str(default) if default else "")
+        if raw.isdigit() and int(raw) > 0:
+            break
+        print("Please type a whole number of steps, for example 500.")
+    target = seen + int(raw)
+    print(f"\nContinuing from step {seen} to step {target}.\n", flush=True)
 ```
 <!-- CELL2:END -->
 
@@ -373,8 +474,36 @@ REPO_DIR = f"{CONTENT}/vslm"
 DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
 import os
+import signal
 import subprocess
 import sys
+
+def run_live(cmd):
+    """Run a command and show its output LIVE in this cell (Colab does not forward a child's output by itself).
+    Stop button: asks the child to save and exit, and keeps showing its output until it is done."""
+    import codecs
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    fd, dec, hits = proc.stdout.fileno(), codecs.getincrementaldecoder("utf-8")(errors="replace"), 0
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.write(dec.decode(chunk))
+            sys.stdout.flush()
+        except KeyboardInterrupt:
+            hits += 1
+            if hits == 1:
+                print("\n>>> Stop pressed: asking it to finish safely (a trainer saves its .checkpoint first). "
+                      "Press Stop again to force-kill.", flush=True)
+                proc.send_signal(signal.SIGINT)
+            else:
+                print("\n>>> Force-killing.", flush=True)
+                proc.kill()
+    sys.stdout.write(dec.decode(b"", final=True))
+    sys.stdout.flush()
+    return proc.wait()
 
 os.chdir(REPO_DIR)
 model_path = MODEL_FILE if os.path.isabs(MODEL_FILE) else os.path.join(DRIVE_DIR, MODEL_FILE)
@@ -386,10 +515,10 @@ cmd = [sys.executable, "vslm_engine.py", "--stage", "test", "--model", model_pat
 if INTERACTIVE:
     cmd.append("--interactive")
 print("Testing", model_path, "\n", flush=True)
-rc = subprocess.call(cmd)
+rc = run_live(cmd)
 if rc != 0:
     print("\nTest failed. Did you run cell 1 (mounts Drive and downloads the code) and cell 2 until it finished?")
-    print("If training is not finished yet, cell 5 can export a .model from the current .checkpoint.")
+    print("If training is not finished yet, cell 5 can export a .model from the saved checkpoint.")
 ```
 <!-- CELL3:END -->
 
@@ -475,8 +604,8 @@ print("Run cell 1 to download the newest code and start again.")
 Exports a `.checkpoint` into a standalone `.model` file (fp16 weights + tokenizer embedded, about
 0.5 GB). The tokenizer is stored inside new checkpoints, so the `.checkpoint` alone is enough.
 
-- `CKPT_FILE = "auto"`: picks `vslm_sft.checkpoint` (chat-tuned) if it exists, otherwise
-  `vslm.checkpoint` (raw pretrained, saved as `vslm_raw.model` with a note).
+- `CKPT_FILE = "auto"`: picks `vslm_sft.finished` (chat-tuned) if it exists, otherwise
+  `vslm.finished` (raw pretrained, saved as `vslm_raw.model` with a note).
 - `OUT_FILE = "auto"`: `vslm.model` for the chat-tuned checkpoint, `vslm_raw.model` for the raw one.
   You can also set a concrete file name, e.g. `"my_model.model"`.
 
@@ -489,7 +618,7 @@ hand.
 # =============================================================================
 # CELL 5 - MAKE A .model FILE FROM A .checkpoint FILE
 # =============================================================================
-CKPT_FILE = "auto"   # "auto" = vslm_sft.checkpoint if it exists (chat-tuned), else vslm.checkpoint (raw)
+CKPT_FILE = "auto"   # "auto" = vslm_sft.finished if it exists (chat-tuned), else the newest pretraining checkpoint (raw)
 OUT_FILE = "auto"    # "auto" = vslm.model for the chat-tuned checkpoint, vslm_raw.model for the raw one
                      # (you can also put a file name like "my_model.model")
 
@@ -498,19 +627,52 @@ REPO_DIR = f"{CONTENT}/vslm"
 DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
 import os
+import signal
 import subprocess
 import sys
 
+def run_live(cmd):
+    """Run a command and show its output LIVE in this cell (Colab does not forward a child's output by itself).
+    Stop button: asks the child to save and exit, and keeps showing its output until it is done."""
+    import codecs
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    fd, dec, hits = proc.stdout.fileno(), codecs.getincrementaldecoder("utf-8")(errors="replace"), 0
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.write(dec.decode(chunk))
+            sys.stdout.flush()
+        except KeyboardInterrupt:
+            hits += 1
+            if hits == 1:
+                print("\n>>> Stop pressed: asking it to finish safely (a trainer saves its .checkpoint first). "
+                      "Press Stop again to force-kill.", flush=True)
+                proc.send_signal(signal.SIGINT)
+            else:
+                print("\n>>> Force-killing.", flush=True)
+                proc.kill()
+    sys.stdout.write(dec.decode(b"", final=True))
+    sys.stdout.flush()
+    return proc.wait()
+
 os.chdir(REPO_DIR)
-sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.checkpoint")
-raw_ckpt = os.path.join(DRIVE_DIR, "vslm.checkpoint")
+sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.finished")
+if not os.path.exists(sft_ckpt):
+    sft_ckpt = os.path.join(DRIVE_DIR, "vslm_sft.checkpoint")       # older runs
+raw_ckpt = os.path.join(DRIVE_DIR, "vslm.finished")
+for _alt in ("autosave/vslm.checkpoint", "vslm.checkpoint"):          # mid-training autosave / older runs
+    if not os.path.exists(raw_ckpt) and os.path.exists(os.path.join(DRIVE_DIR, _alt)):
+        raw_ckpt = os.path.join(DRIVE_DIR, _alt)
 
 if CKPT_FILE == "auto":
     if os.path.exists(sft_ckpt):
         ckpt, out = sft_ckpt, os.path.join(DRIVE_DIR, "vslm.model")
     elif os.path.exists(raw_ckpt):
         ckpt, out = raw_ckpt, os.path.join(DRIVE_DIR, "vslm_raw.model")
-        print("NOTE: no vslm_sft.checkpoint yet, so this exports the RAW pretrained checkpoint (not")
+        print("NOTE: no vslm_sft.finished yet, so this exports the RAW pretrained checkpoint (not")
         print("      chat-tuned). Saved as vslm_raw.model. Let cell 2 finish to get chat-tuned vslm.model.\n")
     else:
         ckpt = None
@@ -529,7 +691,7 @@ if ckpt is not None:
         cmd = [sys.executable, "vslm_engine.py", "--stage", "export", "--ckpt", ckpt, "--out_model", out,
                "--tok", os.path.join(DRIVE_DIR, "tok.json")]  # only used for old checkpoints without embedded tokenizer
         print("Converting", ckpt, "->", out, "\n", flush=True)
-        rc = subprocess.call(cmd)
+        rc = run_live(cmd)
         if rc == 0:
             print(f"\nDone: {out} ({os.path.getsize(out) / 1e6:.0f} MB).")
             print("Download it from Google Drive and open it with the `running engine` chat app.")
@@ -545,9 +707,10 @@ if ckpt is not None:
 | File | Size (250M) | What it is |
 |---|---|---|
 | `vslm.model` | ~0.5 GB | **Chat-ready model**: fp16 weights + config + tokenizer in one file. Download this one. |
-| `vslm.checkpoint` | ~3 GB | Pretraining state: weights + optimizer + data position + tokenizer. Used to resume training. |
-| `vslm.checkpoint.json` | tiny | Sidecar with step, config and data position (readable without loading the big file). |
-| `vslm_sft.checkpoint` | ~1 GB | Fine-tuned (chat persona) state. Input for Cell 5. |
+| `vslm.finished` | ~3 GB | End state of training (finished or stopped): weights + optimizer + data position + tokenizer. Used to resume training. |
+| `autosave/vslm.checkpoint` | ~3 GB | Mid-training autosave; removed when `vslm.finished` is written. |
+| `vslm.finished.json` | tiny | Sidecar with step, config and data position (readable without loading the big file). |
+| `vslm_sft.finished` | ~1 GB | Fine-tuned (chat) state. Input for Cell 5. |
 | `vslm_raw.model` | ~0.5 GB | Raw pretrained model without fine-tuning (only when SFT did not run). |
 | `sft_done.json` | tiny | Marker: fine-tuning for this step is already done (so re-running Cell 2 skips it). |
 | `tok.json`, `val.npy` | small | Tokenizer + validation data. Must stay next to the checkpoint to resume pretraining. |
@@ -601,8 +764,8 @@ Full details: [`running engine/README.md`](running%20engine/README.md).
 
 | File | What it is |
 |---|---|
-| `vslm_core.py` | The looping transformer (`VSLM`), KV cache, hand-written persona data. |
-| `vslm2.py` | Rewrites normal answers into VSLM-1 speech (`rockyfy`) and loads real Q&A data. |
+| `vslm_core.py` | The looping transformer (`VSLM`), KV cache, hand-written chat fine-tuning data. |
+| `vslm2.py` | Chat fine-tuning data: loads real Q&A data and applies the answer-style rewrite (`rockyfy`, see Notes and limits). |
 | `vslm_engine.py` | The engine: `auto`, `prep`, `train`, `sft`, `export`, `test`, `run`, `info`, `selftest`. |
 | `running engine/` | Local chat app for `.model` files (`chat.py`, `run_chat.bat`, `run_chat.sh`, README). |
 | `windows app/` | Tauri 2 Windows desktop app: drag/drop a folder, copies the `.model` into the app folder, chats in a window (`ui/`, `src-tauri/`, README). |
@@ -619,8 +782,8 @@ python vslm_engine.py --stage selftest                       # offline tiny end-
 python vslm_engine.py --stage auto --size 250m --steps 1000 --persist /path/to/folder
 python vslm_engine.py --stage test --model vslm.model --prompts "hello||who are you"
 python vslm_engine.py --stage run  --model vslm.model        # chat in the terminal
-python vslm_engine.py --stage export --ckpt vslm.checkpoint --out_model base.model
-python vslm_engine.py --stage info --file vslm.checkpoint
+python vslm_engine.py --stage export --ckpt vslm.finished --out_model base.model
+python vslm_engine.py --stage info --file vslm.finished
 python vslm_engine.py --help
 ```
 
@@ -645,7 +808,7 @@ and startup knobs: `--shard_tokens` (default 10M), `--first_shard_tokens` (defau
 | Cell 1 fails in `git clone` (exit code 128) or `Unable to read current working directory` | Replace Cell 1 (and Cell 4) with the current versions from this README/notebook and run Cell 1 again: it resets a deleted working directory to `/content`, replaces any leftover/broken `/content/vslm` folder, and falls back to a zip download if git fails. Cell 4 now leaves deleted folders before wiping them. |
 | `Google Drive is not mounted` | Run Cell 1 first (it mounts Drive), then Cell 2 again. |
 | Cell 2 says `nothing to train` | The checkpoint already reached `STEPS`. Raise `STEPS` to train further. |
-| Cell 2 seems stuck / no sample yet | Step lines print at least every ~25 seconds and show `next sample step N (~Xm)`; the first sample prints right after step 1. `[prep]` lines show data-prep progress while training waits for the first shard (the first shard is now small so training starts sooner). If the GPU does not support `torch.compile` it prints a warning and continues without it; out-of-memory falls back to a smaller micro-batch automatically. |
+| Cell 2 seems stuck / no sample yet | Cell 2 streams the trainer's output live. You should see a `=== CHECK ===` block (GPU, disk, Drive), then `[prep]` lines (tokenizer + first shard, ~5-10 min), then `step ...` lines (loss, tok/s, TFLOPs, GPU %, VRAM, `next sample` / `next checkpoint` countdowns), a text sample right after step 1, and a `CHECKPOINT` block every `SAVE_EVERY` steps. If nothing new prints for 45 s you get an `[alive] <phase> ...` line with VRAM. The same output is saved to `train.log` next to the checkpoint on Drive. High VRAM (about 10 GB on a T4) is normal: the trainer picks a bigger micro-batch when memory allows. |
 | Session died / Colab disconnected | Nothing is lost beyond the work since the last autosave. Run Cell 1 and Cell 2 again: it resumes from Drive. Lower `SAVE_EVERY` or set `MAX_HOURS` to lose less. |
 | `No checkpoint found` in Cell 5 | Run Cell 2 first, or check `CKPT_FILE`. Cell 5 only converts existing checkpoints. |
 | Cell 3 says the model file is missing | Finish Cell 2, or run Cell 5 to export the current checkpoint first. |
@@ -657,8 +820,12 @@ and startup knobs: `--shard_tokens` (default 10M), `--first_shard_tokens` (defau
 
 ## Notes and limits
 
-- The model is small and the chat persona is intentionally broken alien-friend English. It answers
+- The model is small (about 250M unique parameters), so expect simple answers and mistakes. It answers
   one message at a time and does not remember earlier turns.
+- The fine-tuning step in the current code still rewrites its training answers into a simplified,
+  article-free style (`rockyfy` in `vslm2.py`), so the chat model will still talk that way. Pretraining
+  and the architecture do not depend on it; to get plain English, the fine-tuning data code has to be
+  changed (not done yet).
 - The timing numbers for a T4 (originally about 16 s/step, fine-tuning about 30 min) are rough
   estimates; with `COMPILE = True` and the automatic larger micro-batch it can be faster. Watch the
   printed `tok/s` and `eta` lines for your own run.

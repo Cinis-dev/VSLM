@@ -1,11 +1,13 @@
 # =============================================================================
-# CELL 1 - DOWNLOAD / UPDATE THE CODE   (run this first, every session)
+# CELL 1 - THE ONLY CELL YOU NEED: downloads the code, then opens a menu (train / test / .model / Drive / reset)
 # =============================================================================
+# Everything is kept on this Colab machine's disk. Google Drive is used only when YOU choose to save something.
+AUTO_MENU = True     # True = open the menu below.  False = only download the code (then use cells 2-5 if you added them)
+
 REPO_URL = "https://github.com/Cinis-dev/VSLM.git"   # <- your repository
 BRANCH = "main"
 CONTENT = "/content"
 REPO_DIR = f"{CONTENT}/vslm"
-DRIVE_DIR = f"{CONTENT}/drive/MyDrive/vslm"
 
 import os
 import shutil
@@ -21,15 +23,7 @@ for _d in (CONTENT, os.path.dirname(CONTENT) or "/", "/", os.path.expanduser("~"
     except OSError:
         continue
 
-# 1) Mount Google Drive (checkpoints and .model files live in DRIVE_DIR)
-try:
-    from google.colab import drive
-    drive.mount("/content/drive")
-except ImportError:
-    print("Not running in Colab: skipping Google Drive mount.")
-
-
-# 2) Download the newest code (or update the existing copy)
+# 1) Download the newest code (or update the existing copy)
 def _rmtree(path):
     def _force(func, p, _exc):
         try:                       # read-only files (e.g. .git objects): make writable and retry
@@ -124,7 +118,7 @@ elif os.path.exists(REPO_DIR) or os.path.islink(REPO_DIR):
 else:
     _fresh_install()
 
-# 3) Install the two extra libraries the engine needs (torch is already on Colab)
+# 2) Install the two extra libraries the engine needs (torch is already on Colab)
 _run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets"])
 
 os.chdir(REPO_DIR)
@@ -136,3 +130,11 @@ elif os.path.isfile(commit_file):
 else:
     commit = "main (downloaded as zip)"
 print("Code ready in", REPO_DIR, "| latest commit:", commit)
+
+# 3) Open the menu (the logic lives in colab/vslm_colab.py, so future updates arrive with this cell's download)
+sys.path.insert(0, os.path.join(REPO_DIR, "colab"))
+import importlib
+import vslm_colab
+importlib.reload(vslm_colab)
+if AUTO_MENU:
+    vslm_colab.menu()

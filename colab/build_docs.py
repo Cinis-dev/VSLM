@@ -46,14 +46,13 @@ def inject(text, cid, code):
 def make_notebook(cells):
     intro = ("# VSLM-1 - Very Small Looping Model (Colab notebook)\n\n"
              "1. Set the runtime to GPU: **Runtime > Change runtime type > T4 GPU > Save**.\n"
-             "2. Run the cells in this order: **Cell 1** (download code) -> **Cell 2** (train; edit "
-             "`STEPS` at the top) -> **Cell 5** (turn the .checkpoint into a .model) -> **Cell 3** "
-             "(test prompts and sampling).\n"
-             "3. **Cell 4** is a full reset: it deletes the code, scratch data and the Drive folder "
-             "(checkpoint + .model). Run it only when you want to wipe everything and start over, "
-             "then run Cell 1 again.\n"
-             "4. Download `vslm.model` from Google Drive (`MyDrive/vslm/`) and chat with it locally "
-             "using the `running engine` folder.")
+             "2. Run **Cell 1** only: it downloads the code and opens a menu (train, test, make a .model, "
+             "save to Google Drive, back up, reset). Everything stays on the Colab disk until you choose to "
+             "save it to Drive.\n"
+             "3. Cells 2-5 are optional: the same actions as separate cells with settings you edit in code "
+             "(set `AUTO_MENU = False` in Cell 1 to use them instead of the menu).\n"
+             "4. Save your `.model` to Google Drive from the menu, download it, and chat with it locally "
+             "using the `running engine` folder or the Windows app.")
     nb_cells = [{"cell_type": "markdown", "metadata": {}, "source": intro.splitlines(keepends=True)}]
     for cid, fname, title in CELLS:
         code = cells[cid]

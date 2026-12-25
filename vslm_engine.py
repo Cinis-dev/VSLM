@@ -17,8 +17,8 @@ Stages:
            enables torch.compile when it works.
   sft    : fine-tunes on real Q&A whose answers are rewritten into VSLM-1 speech (rockyfy) + persona pairs.
   auto   : ONE command for Colab: prep in background + train/resume + sft + write .model; everything
-           that must survive lives in --persist (Google Drive). Safe to run again and again: it resumes.
-  test   : loads a .model and answers prompts (defaults, --prompts "a||b", or --interactive) with the
+           that must survive lives in --persist (default /content/vslm_state on the Colab disk). Safe to run again and again: it resumes.
+  test   : loads a .model (or, with --test_ckpt, a checkpoint) and answers prompts (defaults, --prompts "a||b", or --interactive) with the
            sampling settings --temp --top_k --top_p --rep --max_new --samples.
   run    : chats with a .model in the terminal.
   export : turns a .checkpoint into a .model (the tokenizer is embedded in new checkpoints).
@@ -344,7 +344,7 @@ class AsyncSaver:
                 shutil.copyfile(local, tmp)
                 os.replace(tmp, path)
                 write_json(sidecar_path, sidecar)
-                print(f"checkpoint SAFE on Drive {label}({size / 2**30:.2f} GiB, copy took {time.time() - t1:.0f}s): {path}",
+                print(f"checkpoint copied to {dest_dir} {label}({size / 2**30:.2f} GiB, copy took {time.time() - t1:.0f}s): {path}",
                       flush=True)
             except Exception as e:                      # keep the local copy so nothing is lost
                 self.error = f"{type(e).__name__}: {e} (local copy kept at {local})"
@@ -398,6 +398,23 @@ def load_model_file(path, device):
     model.load_state_dict(st)
     model.eval()
     return model, Tokenizer.from_str(m["tokenizer"]), m
+
+
+def load_checkpoint_for_test(path, device, tok_path=None):
+    """Load weights + tokenizer straight from a .checkpoint/.finished file (no .model needed)."""
+    from tokenizers import Tokenizer
+    ck = load_file(path, "cpu", CKPT_FMT)           # the optimizer state stays on the CPU
+    tok_json = ck.get("tokenizer") or (read_text(tok_path) if tok_path and os.path.exists(tok_path) else None)
+    if not tok_json:
+        raise SystemExit(f"{path} has no embedded tokenizer and --tok was not found")
+    model = build_model(ck["cfg"], device)
+    st = {k: v.float() for k, v in ck["state"].items()}
+    st["head.weight"] = st["tok.weight"]
+    model.load_state_dict(st)
+    model.eval()
+    meta = dict(ck.get("meta", {}))
+    meta.setdefault("stage", ck.get("stage"))
+    return model, Tokenizer.from_str(tok_json), {"cfg": ck["cfg"], "meta": meta}
 
 
 # ----------------------------------------------------------------------------
@@ -881,7 +898,7 @@ def stage_train(args, device):
             signal.signal(sig, h)
         if not saver.wait():
             final_saved = False
-            print("WARNING: the final checkpoint may not be on Drive. Check the message above before closing Colab.",
+            print("WARNING: the final checkpoint may not be fully copied. Check the message above before closing Colab.",
                   flush=True)
     if final and final_saved:                       # the mid-training autosave is obsolete now
         keep = {os.path.abspath(final), os.path.abspath(final) + ".json"}
@@ -1114,13 +1131,17 @@ def stage_sft(args, device):
 # ----------------------------------------------------------------------------
 def stage_test(args, device):
     """Cell 3: load a .model and answer prompts (default set, --prompts 'a||b', or --interactive)."""
-    if not os.path.exists(args.model):
-        raise SystemExit(f"{args.model} not found. Finish training (cell 2) first, or run cell 5 to export "
-                         f"a .model from a .checkpoint.")
-    model, tok, m = load_model_file(args.model, device)
+    src = args.model
+    if not (src and os.path.exists(src)) and getattr(args, "test_ckpt", None):
+        src = args.test_ckpt                    # no .model yet: test straight from a checkpoint
+        model, tok, m = load_checkpoint_for_test(src, device, args.tok)
+    elif not os.path.exists(args.model):
+        raise SystemExit(f"{args.model} not found. Finish training first, or make a .model from a checkpoint.")
+    else:
+        model, tok, m = load_model_file(args.model, device)
     meta = m.get("meta", {})
     kind = "chat-tuned (SFT)" if meta.get("stage") == "sft" or meta.get("sft_steps") else "raw pretrained"
-    print(f"loaded {args.model}: ~{count_unique(m['cfg'])/1e6:.0f}M unique params, layers looped x{m['cfg']['loops']}, "
+    print(f"loaded {src}: ~{count_unique(m['cfg'])/1e6:.0f}M unique params, layers looped x{m['cfg']['loops']}, "
           f"{meta.get('tokens_seen', 0)/1e6:.1f}M tokens seen, {kind}", flush=True)
     print(f"sampling: temperature={args.temp}  top_k={args.top_k}  top_p={args.top_p}  "
           f"repeat_penalty={args.rep}  max_new={args.max_new}  samples_per_prompt={args.samples}  seed={args.seed}\n",
@@ -1593,6 +1614,9 @@ def stage_selftest(args, device):
         t.temp, t.top_k, t.top_p, t.rep, t.max_new = 0.8, 30, 0.9, 1.1, 20
         stage_test(t, device)
         print("ok: test stage answered prompts with sampling", flush=True)
+        t.model, t.test_ckpt = "missing.model", "t.finished"
+        stage_test(t, device)
+        print("ok: test stage also works straight from a checkpoint (no .model needed)", flush=True)
         a = argparse.Namespace(**vars(args))
         a.file = "t.model"
         stage_info(a, device)
@@ -1614,8 +1638,8 @@ def main():
     ap = argparse.ArgumentParser(description="VSLM-1 engine (looped transformer, train on Colab, run anywhere)")
     ap.add_argument("--stage", choices=["auto", "prep", "train", "sft", "export", "test", "run", "info", "selftest"],
                     required=True)
-    ap.add_argument("--persist", default="/content/drive/MyDrive/vslm",
-                    help="auto: folder that survives (Google Drive): checkpoint, tokenizer, val.npy, .model")
+    ap.add_argument("--persist", default="/content/vslm_state",
+                    help="auto: folder for checkpoints, tokenizer, val.npy, .model (a Google Drive folder also works)")
     ap.add_argument("--datadir", default="/content/vslm_data", help="auto: local scratch for token shards")
     ap.add_argument("--sft_when", choices=["finished", "always", "never", "defer"], default="finished",
                     help="auto: fine-tune + write vslm.model when training finished / after every session / never "
@@ -1634,6 +1658,7 @@ def main():
     ap.add_argument("--out_ckpt", default="vslm_sft.checkpoint", help="sft: where the sft checkpoint goes")
     ap.add_argument("--out_model", default="vslm.model", help="sft/export: the .model file to write")
     ap.add_argument("--model", default="vslm.model", help="run/test: the .model file")
+    ap.add_argument("--test_ckpt", default="", help="test: use this checkpoint when --model does not exist")
     ap.add_argument("--file", default="vslm.checkpoint", help="info: a .checkpoint or .model file")
     ap.add_argument("--size", choices=list(SIZES), default="250m")
     ap.add_argument("--loops", type=int, default=2, help="times the layers are reused (keep 2)")

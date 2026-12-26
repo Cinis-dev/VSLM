@@ -19,6 +19,10 @@ SCRATCH_DIR = f"{CONTENT}/vslm_data"     # token shards (can be re-made)
 DRIVE_ROOT = f"{CONTENT}/drive/MyDrive"
 DRIVE_FOLDER = "vslm"                    # My Drive/vslm/<run name>/...  and  My Drive/vslm/<run name>.model
 
+TPP_MIN, TPP_MAX, TPP_DEFAULT = 15.0, 22.0, 20.0     # training tokens per parameter (the engine enforces it too)
+PARAMS = {"250m": 247e6, "100m": 110e6}              # approximate unique parameters per size
+T4_TOKENS_PER_SEC = {"250m": 4800}                   # seen in a real T4 log; only used for the time estimate
+
 DEFAULT_PROMPTS = [
     "hello", "who are you", "how do you think", "what is the capital of France?", "what is photosynthesis",
     "give me three tips for sleeping better", "i am sad", "tell me a joke", "what is 7 times 6",
@@ -157,7 +161,8 @@ def scan_runs():
         meta = (j or {}).get("meta", {})
         runs.append(dict(name=meta.get("name") or ("vslm (old run)" if d == base else os.path.basename(d)),
                          dir=d, step=step, saved_at=meta.get("saved_at"), ckpt=path,
-                         finished=path.endswith(".finished")))
+                         finished=path.endswith(".finished"), tpp=meta.get("tpp"), size=meta.get("size"),
+                         planned=meta.get("total_steps_plan")))
     return sorted(runs, key=lambda r: r["saved_at"] or "", reverse=True)
 
 
@@ -231,15 +236,44 @@ def publish_model(run, src):
 
 
 # ----------------------------------------------------------------------------- training
+def _hours(tokens, size):
+    rate = T4_TOKENS_PER_SEC.get(size)
+    return f"about {tokens / rate / 3600:.0f} hours (~{tokens / rate / 86400:.1f} days) of T4 time at ~{rate} tokens/s" if rate else \
+        "a long time (much faster than 250m, but measure it in your own run)"
+
+
+def ask_tpp(size):
+    """Tokens per parameter for a new run (15-22). Explains what it costs."""
+    params = PARAMS.get(size, 247e6)
+    while True:
+        raw = ask(f"Training tokens per parameter, {TPP_MIN:g}-{TPP_MAX:g} [{TPP_DEFAULT:g}]: ")
+        if raw is None:
+            return None
+        try:
+            tpp = float(raw) if raw else TPP_DEFAULT
+        except ValueError:
+            tpp = 0
+        if TPP_MIN <= tpp <= TPP_MAX:
+            break
+        print(f"Please type a number from {TPP_MIN:g} to {TPP_MAX:g}.")
+    tokens = params * tpp
+    print(f"\n-> about {tokens / 1e9:.1f}B training tokens; the right amount of data is downloaded for it.")
+    print(f"   That is {_hours(tokens, size)}.")
+    print("   Training is resumable: you can stop any time and continue later, even in another Colab session.")
+    return tpp
+
+
 def train(steps=None, save_every=50, sample_every=20, sample_prompt="Once upon a time", max_hours=0,
-          size="250m", compile=False, sft_when="finished"):
-    """Pick a run to continue (or start a new named one), train, then ask 'continue training?' until you say no."""
+          size="250m", compile=False, sft_when="finished", tokens_per_param=None):
+    """Pick a run to continue (or start a new named one), train, then ask 'continue training?' until you say no.
+    Real sizes train for 15-22 tokens per parameter (the data is sized to match); `tiny` uses a plain step count."""
     if not mount_drive():
         return
     preflight()
     run = choose_run("Training runs on Google Drive - continue one, or start a new one:", allow_new=True)
     if run is None:
         return
+    plan = None                                   # {"tpp": x} or {"steps": n}
     if run == "new":
         name = ask_new_name()
         if name is None:
@@ -248,73 +282,120 @@ def train(steps=None, save_every=50, sample_every=20, sample_prompt="Once upon a
         if sz is None:
             return
         size = sz.lower() if sz.lower() in ("250m", "100m", "tiny") else size
-        run = dict(name=name, dir=os.path.join(base_dir(), name), step=None)
+        if size == "tiny":
+            raw = ask("Total training steps [20]: ") if steps is None else str(steps)
+            if raw is None:
+                return
+            plan = {"steps": int(raw) if raw.isdigit() and int(raw) > 0 else 20}
+        else:
+            tpp = tokens_per_param if tokens_per_param else ask_tpp(size)
+            if tpp is None:
+                return
+            plan = {"tpp": min(max(float(tpp), TPP_MIN), TPP_MAX)}
+        run = dict(name=name, dir=os.path.join(base_dir(), name), step=None, size=size)
         print(f"\nNew training '{name}'. Its checkpoint will be kept in My Drive/{DRIVE_FOLDER}/{name}/ "
               f"(each save replaces the previous one).")
     else:
+        size = run.get("size") or size
         print(f"\nContinuing '{run['name']}' from step {run['step']}.")
+        if run.get("tpp"):
+            plan = {"tpp": float(run["tpp"])}
+            print(f"Plan: {plan['tpp']:g} tokens per parameter.")
+        else:                                     # old runs and tiny tests: a plain total step count
+            raw = ask(f"Total training steps (already at step {run['step']}) [1000]: ") if steps is None else str(steps)
+            if raw is None:
+                return
+            plan = {"steps": int(raw) if raw.isdigit() and int(raw) > 0 else 1000}
     persist = run["dir"]
     os.makedirs(persist, exist_ok=True)
 
-    def current():
+    def latest():
+        """(step, planned_steps) of the newest checkpoint in the run folder."""
         c = _checkpoints_in(persist)
-        return c[0][1] if c else None
+        if not c:
+            return None, None
+        j = c[0][2] or {}
+        return c[0][1], (j.get("meta") or {}).get("total_steps_plan")
 
-    cur = current()
-    if steps is None:
-        raw = ask(f"Total training steps{f' (already at step {cur})' if cur else ''} [1000]: ")
-        if raw is None:
-            return
-        steps = int(raw) if raw.isdigit() and int(raw) > 0 else 1000
     print("\nWhat you will see: data prep (tokenizer + first shard, ~5-10 min), then 'step ...' lines with loss / speed /")
     print("VRAM, a text sample after step 1, and a CHECKPOINT line every %d steps (saved to Drive in the background," % save_every)
     print("replacing the previous one). '[alive] ...' lines mean it is busy, not stuck. Press Stop to save and exit.\n")
     extra = ["--compile"] if compile else []
 
-    def cmd(n, sft):
+    def cmd(pl, sft):
+        amount = ["--tokens_per_param", str(pl["tpp"])] if "tpp" in pl else ["--steps", str(pl["steps"])]
         return [sys.executable, "-u", "vslm_engine.py", "--stage", "auto", "--persist", persist,
-                "--datadir", SCRATCH_DIR, "--size", size, "--run_name", run["name"], "--steps", str(n),
+                "--datadir", SCRATCH_DIR, "--size", size, "--run_name", run["name"]] + amount + [
                 "--save_every", str(save_every), "--sampleevery", str(sample_every),
                 "--sampleprompt", sample_prompt] + extra + ["--max_hours", str(max_hours), "--sft_when", sft]
 
     sft_now = "defer" if sft_when == "finished" else sft_when   # fine-tune once, after the last 'continue?'
-    target = steps
     while True:
-        c = cmd(target, sft_now)
+        c = cmd(plan, sft_now)
         print("Running:", " ".join(c), "\n", flush=True)
         rc = run_live(c)
         if rc != 0:
             print(f"\nTraining process exited with code {rc}. Scroll up for the error (or read {persist}/train.log).")
             return
-        seen = current()
+        seen, planned = latest()
         if seen is None:
             return
-        done = seen >= target
+        if "steps" in plan:
+            planned = plan["steps"]
+        done = planned is not None and seen >= planned
         print("\n" + "=" * 70)
         print(("TRAINING '%s' FINISHED at step %d." % (run["name"], seen)) if done else
-              ("TRAINING '%s' STOPPED at step %d of %d." % (run["name"], seen, target)))
+              ("TRAINING '%s' STOPPED at step %d of %s." % (run["name"], seen, planned or "?")))
         print("Your checkpoint: %s" % persist)
         print("=" * 70)
-        if not yes("Continue training? (y/n): "):
-            if done and sft_when == "finished":
-                print("\nOK. Now making the chat model (fine-tuning) ...\n", flush=True)
-                if run_live(cmd(seen, "finished")) != 0:
+        more = yes("Continue training? (y/n): ")
+        if more and "tpp" in plan and not done:
+            print(f"\nContinuing the same plan ({plan['tpp']:g} tokens per parameter).\n", flush=True)
+            continue
+        if more and "tpp" in plan:                # finished the budget: allow raising it, up to the 22 limit
+            if plan["tpp"] >= TPP_MAX - 1e-9:
+                print(f"This run already has the maximum of {TPP_MAX:g} tokens per parameter, so there is nothing "
+                      f"more to train.")
+                more = False
+            else:
+                while True:
+                    raw = ask(f"New total tokens per parameter (now {plan['tpp']:g}, max {TPP_MAX:g}): ")
+                    if raw is None:
+                        more = False
+                        break
+                    try:
+                        v = float(raw)
+                    except ValueError:
+                        v = 0
+                    if plan["tpp"] < v <= TPP_MAX:
+                        plan = {"tpp": v}
+                        break
+                    print(f"Please type a number above {plan['tpp']:g} and up to {TPP_MAX:g}.")
+                if more:
+                    print(f"\nContinuing up to {plan['tpp']:g} tokens per parameter.\n", flush=True)
+                    continue
+        elif more:                                # plain step plans (tiny / old runs)
+            default = 0 if done else planned - seen
+            while True:
+                raw = ask("How many more steps? " + (f"(Enter = {default}, up to the planned {planned}) " if default else ""))
+                if raw is None:
                     return
-            elif not done:
-                print("\nOK. Start training again any time and pick this run to continue.")
+                raw = raw or (str(default) if default else "")
+                if raw.isdigit() and int(raw) > 0:
+                    break
+                print("Please type a whole number of steps, for example 500.")
+            plan = {"steps": seen + int(raw)}
+            print(f"\nContinuing from step {seen} to step {plan['steps']}.\n", flush=True)
+            continue
+        if done and sft_when == "finished":
+            print("\nOK. Now making the chat model (fine-tuning) ...\n", flush=True)
+            fin = dict(plan) if "tpp" in plan else {"steps": seen}
+            if run_live(cmd(fin, "finished")) != 0:
                 return
-            break
-        default = 0 if done else target - seen
-        while True:
-            raw = ask("How many more steps? " + (f"(Enter = {default}, up to the planned {target}) " if default else ""))
-            if raw is None:
-                return
-            raw = raw or (str(default) if default else "")
-            if raw.isdigit() and int(raw) > 0:
-                break
-            print("Please type a whole number of steps, for example 500.")
-        target = seen + int(raw)
-        print(f"\nContinuing from step {seen} to step {target}.\n", flush=True)
+        elif not done:
+            print("\nOK. Start training again any time and pick this run to continue.")
+            return
+        break
     src = model_path(run)
     if src:
         publish_model(run, src)

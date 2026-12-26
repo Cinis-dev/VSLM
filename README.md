@@ -28,7 +28,7 @@ data prep, training, checkpoints, export and local chat.
 
    | Menu | What it does |
    |---|---|
-   | `1` | Train. Lists your saved runs by name (with step and save date) and a last option **Start a NEW training**. A new run asks for its **name** once, then size and steps. When it finishes or you stop it: `Continue training? (y/n)`, then `How many more steps?` |
+   | `1` | Train. Lists your saved runs by name (with step and save date) and a last option **Start a NEW training**. A new run asks for its **name** once, then size and tokens per parameter (15-22). When it finishes or you stop it: `Continue training? (y/n)`, then `How many more steps?` |
    | `2` | Test prompts on a run. Uses its `.model`, **otherwise its checkpoint**, so you can test before any `.model` exists. |
    | `3` | Make a `.model` file from a run's checkpoint (saved on Drive as `<name>.model`). |
    | `4` | Delete a run from Google Drive (asks you to type its name). |
@@ -224,8 +224,27 @@ if AUTO_MENU:
 
 ### Cell 2 (optional) - Train with settings you edit in code (same as menu `1`; it still asks which run)
 
-`STEPS` is the **total number of training steps** you want. Training is resumable, so raising `STEPS`
-later continues from the saved checkpoint instead of starting over.
+### How long it trains: tokens per parameter
+
+You choose **15 to 22 training tokens per parameter** (default 20) when you start a new run of a real size.
+The trainer turns that into a step count and downloads/prepares exactly that much data
+(`parameters x tokens/parameter`, plus a small margin). Numbers for a T4:
+
+| Size | Unique parameters | At 20 tokens/param | Estimated T4 time |
+|---|---|---|---|
+| `250m` | ~247M | ~4.9B tokens (~75,000 steps) | ~286 hours (about 12 days) at the ~4,800 tokens/s seen in a real log |
+| `100m` | ~110M | ~2.2B tokens | much shorter, measure the `tok/s` in your own run |
+| `tiny` | - | plain step count (smoke test) | minutes |
+
+The 250M run is therefore a **very long** job: it is fully resumable (pick the run again in menu `1`; at most
+`SAVE_EVERY` steps are lost), but plan for many Colab sessions, or choose `100m`. If the plan needs more than
+about 8.5B tokens a new run automatically uses the larger FineWeb-Edu `sample-100BT` config instead of
+`sample-10BT`; an existing run never switches dataset. When a run has reached its budget you can still raise it
+(up to 22 tokens per parameter) after `Continue training? y`. `tiny` runs and runs made before this option keep
+using a plain `STEPS` count.
+
+`TOKENS_PER_PARAM` sets that budget for new real-size runs (`STEPS` is only used for `tiny` and old runs).
+Training is resumable.
 
 ```python
 STEPS = 1000
@@ -250,29 +269,30 @@ What happens when you run it:
 - **Autosave:** the checkpoint is saved every `SAVE_EVERY` steps to `My Drive/vslm/<name>/autosave/vslm.checkpoint`. It is written to the fast local disk first and copied to Drive in the background (atomic replace), so training does not wait for Drive and the older checkpoint is replaced, never piled up. The run name and the save date are stored inside it. When training finishes, you press Stop, or `MAX_HOURS` is reached, the end state is saved as **`vslm.finished`** and the autosave is deleted. It prints
   a `=== CHECKPOINT ... ===` block, `checkpoint written locally ...`, then `checkpoint copied to ...` when the copy to Drive is done. A save that gets interrupted mid-write is
   never corrupted (atomic write).
-- **When `STEPS` is reached (or you press Stop):** it asks `Continue training? (y/n)`. `y` asks `How many more
-  steps?` and trains on. `n` fine-tunes the model for chat, writes `vslm.model` (chat-ready, about 0.5 GB)
+- **When the budget is reached (or you press Stop):** it asks `Continue training? (y/n)`. After a stop, `y` simply
+  continues the plan; after finishing, `y` asks for a higher tokens-per-parameter total (max 22). `n` fine-tunes the model for chat, writes `vslm.model` (chat-ready, about 0.5 GB)
   and saves it on Drive as `<name>.model`.
-- **Run it again:** if the checkpoint is already at `STEPS`, it does nothing (unless fine-tuning has
-  not finished yet). If you raise `STEPS`, it resumes exactly where it stopped.
+- **Run it again:** if the checkpoint already reached its budget, it does nothing (unless fine-tuning has
+  not finished yet). If you raise the budget, it resumes exactly where it stopped.
 - **Stopping early:** press Stop, or set `MAX_HOURS` (e.g. `10`) to save and stop cleanly after that
   many hours. Run Cell 1 + Cell 2 again in a new session to continue.
 
-Knobs at the top (only `STEPS` normally needs editing):
+Knobs at the top (only `TOKENS_PER_PARAM` normally matters):
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `STEPS` | `1000` | Total optimizer steps to train. Raise it later to train longer. |
+| `TOKENS_PER_PARAM` | `20` | Training tokens per parameter, 15-22 (see above). Decides the steps and the amount of data. |
+| `STEPS` | `1000` | Only for `SIZE = "tiny"` and old runs: total optimizer steps. |
 | `SAVE_EVERY` | `50` | Save the checkpoint to Drive every N steps (about 10-15 min on a T4); it replaces the previous one. |
 | `SAMPLE_EVERY` | `20` | Print a sample right after step 1, then every N training steps (`0` = off). Also printed at the last step and during fine-tuning. |
 | `SAMPLE_PROMPT` | `"Once upon a time"` | Prompt for those samples: pretraining continues it as text, fine-tuning answers it as a chat message. |
 | `MAX_HOURS` | `0` | `0` = no limit; e.g. `10` = save and stop cleanly after 10 hours. |
 | `SIZE` | `"250m"` | `"250m"` (default), `"100m"` (faster, ~110M params), `"tiny"` (pipeline smoke test only). |
 | `COMPILE` | `False` | Opt-in `torch.compile`. It can make steps faster, but the first compile can take many minutes on Colab's 2 CPU cores (the cell prints `[alive]` lines meanwhile). Falls back to normal training if it fails. |
-| `SFT_WHEN` | `"finished"` | `"finished"` = fine-tune + write `vslm.model` when `STEPS` is reached; `"always"` = after every session; `"never"` = raw model only (`vslm_raw.model`). |
+| `SFT_WHEN` | `"finished"` | `"finished"` = fine-tune + write `vslm.model` when the budget is reached; `"always"` = after every session; `"never"` = raw model only (`vslm_raw.model`). |
 
-Rough T4 timing (estimate, 250M size, 65536 tokens per step): originally about 16 seconds per step
-(1000 steps about 4.5 hours of pure training), plus about 30 minutes for the fine-tuning at the end.
+Rough T4 timing (250M size, 65536 tokens per step): about 13.5 seconds per step (~4,800 tokens/s in a real log),
+plus about 30 minutes for the fine-tuning at the end.
 The speed-ups (bigger micro-batch when memory allows, data prep at
 lower CPU priority, smaller first shard, optional `torch.compile`) can make this quicker; watch the `tok/s`,
 `TFLOPs` and `eta` printed in your own run. You can split it over as many
@@ -283,7 +303,9 @@ Colab sessions as you like: pick your run in menu `1` to continue.
 # =============================================================================
 # CELL 2 (optional) - TRAIN with settings you edit here.  The menu in cell 1 does the same with questions.
 # =============================================================================
-STEPS = 1000          # <-- total training steps. Resumable: ask for more later. Rough T4 speed: 12-20 s per step.
+TOKENS_PER_PARAM = 20 # <-- how long to train: 15-22 training tokens per parameter (the right amount of data is downloaded).
+#                        For "250m" that is ~4-5B tokens = many days on a T4 (resumable!). "100m" is much quicker.
+STEPS = 1000          # only used for SIZE = "tiny" (smoke test) and for old runs made before TOKENS_PER_PARAM existed
 SAVE_EVERY = 50       # save the checkpoint to Google Drive every N steps (~10-15 min on a T4); it replaces the previous one
 SAMPLE_EVERY = 20     # print a text sample after step 1, then every N steps (0 = off)
 SAMPLE_PROMPT = "Once upon a time"
@@ -299,7 +321,7 @@ import vslm_colab as v
 importlib.reload(v)
 
 v.train(steps=STEPS, save_every=SAVE_EVERY, sample_every=SAMPLE_EVERY, sample_prompt=SAMPLE_PROMPT,
-        max_hours=MAX_HOURS, size=SIZE, compile=COMPILE, sft_when=SFT_WHEN)
+        max_hours=MAX_HOURS, size=SIZE, compile=COMPILE, sft_when=SFT_WHEN, tokens_per_param=TOKENS_PER_PARAM)
 ```
 <!-- CELL2:END -->
 
@@ -509,7 +531,7 @@ Engine CLI (after `python vslm_engine.py --stage selftest` you can run these any
 
 ```bash
 python vslm_engine.py --stage selftest                       # offline tiny end-to-end test (no network)
-python vslm_engine.py --stage auto --size 250m --steps 1000 --persist /path/to/folder
+python vslm_engine.py --stage auto --size 250m --tokens_per_param 20 --persist /path/to/folder   # or --steps N
 python vslm_engine.py --stage test --model vslm.model --prompts "hello||who are you"
 python vslm_engine.py --stage run  --model vslm.model        # chat in the terminal
 python vslm_engine.py --stage export --ckpt vslm.finished --out_model base.model
@@ -519,7 +541,7 @@ python vslm_engine.py --help
 
 Local/custom dataset: add `--dataset json --data_files path/to/file.jsonl` (a `text` field per line)
 to `auto` or `prep`; `--persona_only` makes SFT skip the HuggingFace Q&A download (offline tests).
-Old `--total_tokens` still works when `--steps 0` is used.
+`--tokens_per_param X` (clamped to 15-22) sets `--steps` and the amount of data; `--dataset_name auto` (default) picks `sample-10BT`, or `sample-100BT` for plans above ~8.5B tokens. Old `--total_tokens` still works when `--steps 0` is used.
 Training samples from the terminal: add `--sampleevery 25 --sampleprompt "Once upon a time"` to
 `auto`, `train` or `sft`; it prints a sample right after step 1 and then every N steps, showing what
 the model generates for that prompt (text continuation during pretraining, chat answer during SFT).
@@ -537,14 +559,14 @@ and startup knobs: `--shard_tokens` (default 10M), `--first_shard_tokens` (defau
 | Notebook link gives 404 | The change is not on `main` yet: use a blank Colab notebook (`https://colab.research.google.com/#create=true`) and paste the cells, or open `VSLM_Colab.ipynb` from the branch on GitHub. |
 | Cell 1 fails in `git clone` (exit code 128) or `Unable to read current working directory` | Replace Cell 1 with the current version from this README and run it again: it resets a deleted working directory to `/content`, replaces any leftover/broken `/content/vslm` folder, and falls back to a zip download if git fails. |
 | `Could not mount Google Drive` / `not writable` | Checkpoints are stored on Drive, so it must be mounted: run the menu item again and allow the pop-up (use the Google account that owns the Drive). |
-| Training says `nothing to train` | The checkpoint already reached the step count. Ask for more steps. |
+| Training says `nothing to train` | The checkpoint already reached its budget. Answer `y` to `Continue training?` to raise it (max 22 tokens per parameter). |
 | Cell 2 seems stuck / no sample yet | Cell 2 streams the trainer's output live. You should see a `=== CHECK ===` block (GPU, disk), then `[prep]` lines (tokenizer + first shard, ~5-10 min), then `step ...` lines (loss, tok/s, TFLOPs, GPU %, VRAM, `next sample` / `next checkpoint` countdowns), a text sample right after step 1, and a `CHECKPOINT` block every `SAVE_EVERY` steps. If nothing new prints for 45 s you get an `[alive] <phase> ...` line with VRAM. The same output is saved to `train.log` next to the checkpoint. High VRAM (about 10 GB on a T4) is normal: the trainer picks a bigger micro-batch when memory allows. |
 | Session died / Colab disconnected | Run Cell 1, choose menu `1` and pick your run in the list: it continues from the last save on Drive (at most `SAVE_EVERY` steps old). |
 | `No training run found on Google Drive yet` | Train first (menu `1`). Tests and `.model` export only use existing runs. |
 | Test: no `.model` yet | It tests straight from the run's checkpoint, nothing to do. |
 | `RESUMING` fails about missing `tok.json` / `val.npy` | Those two files must stay in the run's folder on Drive next to the checkpoint. If they are lost, delete the run (menu `4`) and start a new one. |
 | Drive full / Colab out of disk | Keep ~10 GB free on Drive per 250M run (delete old runs with menu `4`); clean the Colab disk with menu `5`. |
-| Want to test without wasting GPU time | Set `SIZE = "tiny"` and `STEPS = 20` in Cell 2; it runs the whole pipeline (prep, train, resume, SFT, export) in a few minutes. |
+| Want to test without wasting GPU time | Start a `tiny` run with `20` steps (menu `1`, or `SIZE = "tiny"` and `STEPS = 20` in Cell 2); it runs the whole pipeline (prep, train, resume, SFT, export) in a few minutes. |
 
 ---
 

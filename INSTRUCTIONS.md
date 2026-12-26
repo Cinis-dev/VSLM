@@ -55,7 +55,8 @@ it first switches back to `/content` if the notebook's working directory was del
 # =============================================================================
 # CELL 1 - THE ONLY CELL YOU NEED: downloads the code, then opens a menu (train / test / .model / Drive / reset)
 # =============================================================================
-# Everything is kept on this Colab machine's disk. Google Drive is used only when YOU choose to save something.
+# Every training run has a name you choose. Its checkpoint is kept on Google Drive (My Drive/vslm/<name>/), and each
+# save replaces the previous one. Only temporary token shards stay on the Colab disk.
 AUTO_MENU = True     # True = open the menu below.  False = only download the code (then use cells 2-5 if you added them)
 
 REPO_URL = "https://github.com/Cinis-dev/VSLM.git"   # <- your repository
@@ -218,7 +219,7 @@ steps. The optional Cell 2 has the same settings in code: **the line you normall
 # CELL 2 (optional) - TRAIN with settings you edit here.  The menu in cell 1 does the same with questions.
 # =============================================================================
 STEPS = 1000          # <-- total training steps. Resumable: ask for more later. Rough T4 speed: 12-20 s per step.
-SAVE_EVERY = 50       # autosave every N steps (~10-15 min on a T4). Everything stays on this Colab machine's disk.
+SAVE_EVERY = 50       # save the checkpoint to Google Drive every N steps (~10-15 min on a T4); it replaces the previous one
 SAMPLE_EVERY = 20     # print a text sample after step 1, then every N steps (0 = off)
 SAMPLE_PROMPT = "Once upon a time"
 MAX_HOURS = 0         # 0 = no limit; e.g. 10 = save and stop cleanly after 10 hours
@@ -315,7 +316,7 @@ The `.model` is saved on Drive as `<name>.model`; menu `3` first asks which run.
 <!-- CELL5:START -->
 ```python
 # =============================================================================
-# CELL 5 (optional) - MAKE A .model FILE FROM A CHECKPOINT (then it offers to save it to Google Drive)
+# CELL 5 (optional) - MAKE A .model FILE FROM A CHECKPOINT (saved on Google Drive as <name>.model)
 # =============================================================================
 CKPT_FILE = "auto"   # "auto" = the chat-tuned checkpoint if it exists, else the newest pretraining checkpoint (raw)
 OUT_FILE = "auto"    # "auto" = vslm.model (chat-tuned) or vslm_raw.model (raw); or a name like "my_model.model"
@@ -439,6 +440,27 @@ Details: `running engine/README.md`.
 ---
 
 ## Deleting and cleaning up (menu `4` / `5`, or optional Cell 4)
+
+Optional Cell 4 (menu `5` does the same cleaning without editing code):
+
+<!-- CELL4:START -->
+```python
+# =============================================================================
+# CELL 4 (optional) - CLEAN UP (deletes temporary data on this machine; your runs on Google Drive are kept)
+# =============================================================================
+DELETE_CODE = True       # also delete the downloaded code (run cell 1 afterwards to get the newest)
+DELETE_DRIVE = False     # True = ALSO delete the whole My Drive/vslm folder (ALL runs and models!). Needs Drive mounted.
+
+import importlib
+import sys
+sys.path.insert(0, "/content/vslm/colab")
+import vslm_colab as v
+importlib.reload(v)
+
+v.reset(delete_code=DELETE_CODE, delete_drive=DELETE_DRIVE)
+print("Run cell 1 to download the newest code and start again.")
+```
+<!-- CELL4:END -->
 
 - Menu `4` deletes one run from Google Drive (checkpoints, tokenizer, model); you must type the run's name.
 - Menu `5` (and Cell 4) removes the temporary token shards on this machine (`/content/vslm_data`). Cell 4

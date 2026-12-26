@@ -87,6 +87,36 @@ def build_model(cfg, device, drop=0.0):
     return m
 
 
+TPP_MIN, TPP_MAX = 15.0, 22.0                     # allowed training tokens per (unique) parameter
+BIG_DATASET_LIMIT = 8.5e9                         # sample-10BT holds ~10B tokens; ask for more -> sample-100BT
+
+
+def count_params(cfg):
+    """Unique trainable parameters (the tied embedding is counted once; the looped layers once)."""
+    m = build_model(cfg, "cpu")
+    n = sum(p.numel() for p in m.parameters())
+    del m
+    return n
+
+
+def apply_token_budget(args, cfg):
+    """--tokens_per_param X (clamped to 15..22): sets args.steps so that steps x tokens/step = X x parameters.
+    Returns {params, tpp} for the checkpoint metadata, or None when the budget is not used."""
+    want = float(getattr(args, "tokens_per_param", 0) or 0)
+    if want <= 0:
+        return None
+    tpp = min(max(want, TPP_MIN), TPP_MAX)
+    if tpp != want:
+        print(f"NOTE: {want:g} tokens per parameter is outside {TPP_MIN:g}-{TPP_MAX:g}; using {tpp:g}.", flush=True)
+    params = count_params(cfg)
+    tps = args.micro * args.accum * cfg["block"]
+    steps = max(1, math.ceil(params * tpp / tps))
+    args.steps = steps
+    print(f"TOKEN BUDGET: {params / 1e6:.0f}M parameters x {tpp:g} tokens/parameter = {params * tpp / 1e9:.2f}B tokens "
+          f"= {steps} steps of {tps} tokens (this much data is downloaded and prepared)", flush=True)
+    return dict(params=params, tpp=tpp)
+
+
 def total_steps_of(args, block):
     """Total pretraining steps: --steps N if given (> 0), otherwise derived from --total_tokens."""
     if getattr(args, "steps", 0) and args.steps > 0:
@@ -724,6 +754,9 @@ def stage_train(args, device):
         meta = dict(steps=step, tokens_seen=step * tps, total_steps_plan=total_steps,
                     total_tokens_plan=total_tokens, warmup_steps=warm, size=ck_meta.get("size", args.size),
                     stage="pretrain", name=args.run_name or ck_meta.get("name") or "vslm",
+                    dataset_name=ck_meta.get("dataset_name") or getattr(args, "dataset_name", None),
+                    **{k: v for k, v in (getattr(args, "token_plan", None) or {}).items()
+                       if k in ("params", "tpp")},
                     saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))   # shown in the run list
         obj = {"format": CKPT_FMT, "version": 1, "stage": "pretrain", "cfg": cfg,
                "state": model.state_dict(), "opt": opt.state_dict(), "data": data, "meta": meta}
@@ -925,7 +958,8 @@ def stage_train(args, device):
               f"run again to continue.", flush=True)
     elif reason == "no_data":
         print(f"WARNING: data ran out at step {step}/{total_steps}. Checkpoint saved; run again to continue "
-              f"(prep will make more shards).", flush=True)
+              f"(prep will make more shards). If this repeats, the dataset has fewer tokens than the plan: use "
+              f"--dataset_name sample-100BT for a NEW run.", flush=True)
     return reason
 
 
@@ -1335,6 +1369,14 @@ def stage_auto(args, device):
                     raise SystemExit(f"{f} is missing in {P}; it must stay next to the checkpoint. Run cell 4 to reset.")
                 shutil.copy(os.path.join(P, f), f)
             seen = int(sc["data"]["step"])
+            m0 = sc["meta"]
+            if not (getattr(args, "tokens_per_param", 0) or 0) and not args.steps and m0.get("tpp"):
+                args.tokens_per_param = m0["tpp"]                # keep the run's own budget
+            args.token_plan = apply_token_budget(args, sc["cfg"])
+            if m0.get("dataset_name"):
+                args.dataset_name = m0["dataset_name"]           # never switch dataset in the middle of a run
+            elif args.dataset_name == "auto":
+                args.dataset_name = "sample-10BT"                # what runs made before this option used
             target_steps = total_steps_of(args, sc["cfg"]["block"])
             print(f"RESUMING from {ckpt}: step {seen}, {sc['meta'].get('tokens_seen', 0)/1e6:.1f}M tokens seen, "
                   f"target {target_steps} steps", flush=True)
@@ -1344,6 +1386,8 @@ def stage_auto(args, device):
                 status = "finished"
         else:
             print("NEW RUN (no checkpoint in the persist folder). Cleaning old artifacts there ...", flush=True)
+            args.token_plan = apply_token_budget(
+                args, dict(SIZES[args.size], vocab=args.vocab, block=args.block, loops=args.loops))
             for f in ("vslm.checkpoint.json", "vslm_sft.checkpoint", "vslm.finished", "vslm.finished.json",
                       "vslm_sft.finished", "vslm.model", "vslm_raw.model", "sft_done.json", "tok.json", "val.npy",
                       os.path.join("autosave", "vslm.checkpoint"), os.path.join("autosave", "vslm.checkpoint.json")):
@@ -1359,6 +1403,9 @@ def stage_auto(args, device):
             # Enough data for the whole target plus a margin. The first shard is smaller (so training can start
             # sooner), so account for its shortfall when translating tokens into shard indices.
             target_tokens = int(total_steps * tps * 1.02) + args.shard_tokens // 2 + (args.shard_tokens - first_eff)
+            if args.dataset_name == "auto":              # a new run: pick the dataset size that fits the plan
+                args.dataset_name = "sample-10BT" if target_tokens <= BIG_DATASET_LIMIT else "sample-100BT"
+                print(f"dataset: {args.dataset} / {args.dataset_name} (needs {target_tokens / 1e9:.2f}B tokens)", flush=True)
             cmd = [sys.executable, "-u", script, "--stage", "prep", "--vocab", str(args.vocab),
                    "--dataset", args.dataset, "--dataset_name", args.dataset_name,
                    "--target_tokens", str(target_tokens), "--shard_tokens", str(args.shard_tokens),
@@ -1551,6 +1598,19 @@ def stage_selftest(args, device):
         del ck
         print("ok: resume continued from step 30 to step 60 (same warmup)", flush=True)
 
+        # ---- tokens-per-parameter budget
+        bt = argparse.Namespace(micro=2, accum=2, tokens_per_param=20, steps=0)
+        tcfg = dict(SIZES["tiny"], vocab=300, block=64, loops=2)
+        plan = apply_token_budget(bt, tcfg)
+        assert plan["tpp"] == 20 and bt.steps * 2 * 2 * 64 >= plan["params"] * 20 > (bt.steps - 1) * 2 * 2 * 64
+        bt.tokens_per_param, bt.steps = 5, 0
+        assert apply_token_budget(bt, tcfg)["tpp"] == TPP_MIN
+        bt.tokens_per_param, bt.steps = 40, 0
+        assert apply_token_budget(bt, tcfg)["tpp"] == TPP_MAX
+        bt.tokens_per_param, bt.steps = 0, 7
+        assert apply_token_budget(bt, tcfg) is None and bt.steps == 7
+        print("ok: token budget (15-22 tokens per parameter) sets the steps / data size", flush=True)
+
         # ---- cell-2 style: autosaves in their own folder, end state in <name>.finished
         c = argparse.Namespace(**vars(b))
         c.ckpt, c.final_ckpt, c.resume_from, c.resume, c.steps = "auto_dir/t.checkpoint", "t.finished", "t.checkpoint", True, 70
@@ -1670,7 +1730,11 @@ def main():
     ap.add_argument("--block", type=int, default=512)
     # data
     ap.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
-    ap.add_argument("--dataset_name", default="sample-10BT")
+    ap.add_argument("--dataset_name", default="auto",
+                    help="FineWeb-Edu config. auto = sample-10BT, or sample-100BT when the plan needs more than ~8.5B tokens")
+    ap.add_argument("--tokens_per_param", type=float, default=0,
+                    help="auto/train: train on this many tokens per parameter (clamped to 15-22); sets --steps and the "
+                         "amount of data that is downloaded. 0 = use --steps / --total_tokens")
     ap.add_argument("--data_files", default="", help="prep: optional local dataset files (e.g. with --dataset json)")
     ap.add_argument("--target_tokens", type=float, default=5.5e9, help="prep stops after this many tokens")
     ap.add_argument("--shard_tokens", type=int, default=10_000_000)

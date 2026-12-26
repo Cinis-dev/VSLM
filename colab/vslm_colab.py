@@ -1,8 +1,9 @@
 """VSLM-1 Colab helper: everything the notebook cells do, as plain functions plus a text menu.
 
 Cell 1 downloads the repository and calls menu(); cells 2-5 are optional shortcuts that call the same
-functions with settings you can edit. Everything is stored on the Colab machine's own disk
-(STATE_DIR); Google Drive is only used when you ask for it (save a .model / back up the training state).
+functions. Every training run has a NAME you choose when you start it. Its checkpoint lives on Google Drive
+in  My Drive/vslm/<name>/  and is replaced by every new save (the older one is removed), so Drive always
+holds exactly one checkpoint per run. Only the token shards (re-creatable) stay on the Colab disk.
 """
 import json
 import os
@@ -14,10 +15,9 @@ import sys
 
 CONTENT = "/content"
 REPO_DIR = f"{CONTENT}/vslm"
-STATE_DIR = f"{CONTENT}/vslm_state"      # checkpoints, tokenizer, .model files (this machine's disk)
 SCRATCH_DIR = f"{CONTENT}/vslm_data"     # token shards (can be re-made)
 DRIVE_ROOT = f"{CONTENT}/drive/MyDrive"
-DRIVE_FOLDER = "vslm"                    # folder inside MyDrive used for saved models / backups
+DRIVE_FOLDER = "vslm"                    # My Drive/vslm/<run name>/...  and  My Drive/vslm/<run name>.model
 
 DEFAULT_PROMPTS = [
     "hello", "who are you", "how do you think", "what is the capital of France?", "what is photosynthesis",
@@ -68,44 +68,17 @@ def yes(question):
     return a is not None and a.lower() in ("y", "yes")
 
 
-def sanitize_name(name, ext=".model"):
-    """File name typed by the user -> safe name without the extension (we add it ourselves)."""
+def sanitize_name(name, ext=""):
+    """Name typed by the user -> safe file/folder name (without the extension; we add it ourselves)."""
     name = re.sub(r"[^\w.\- ]", "_", (name or "").strip())
-    while name.lower().endswith(ext.lower()):
+    while ext and name.lower().endswith(ext.lower()):
         name = name[:-len(ext)]
     return name.strip(" .") or "vslm"
 
 
-def _json_step(path):
-    try:
-        with open(path + ".json", encoding="utf-8") as f:
-            return int(json.load(f)["data"]["step"])
-    except (OSError, ValueError, KeyError):
-        return None
-
-
-def checkpoints():
-    """[(path, step)] of the training checkpoints in STATE_DIR, newest first."""
-    out = []
-    for name in ("autosave/vslm.checkpoint", "vslm.finished", "vslm.checkpoint"):
-        p = os.path.join(STATE_DIR, name)
-        st = _json_step(p) if os.path.exists(p) else None
-        if st is not None:
-            out.append((p, st))
-    return sorted(out, key=lambda t: -t[1])
-
-
-def saved_step():
-    c = checkpoints()
-    return c[0][1] if c else None
-
-
-def find_model():
-    for name in ("vslm.model", "vslm_raw.model"):
-        p = os.path.join(STATE_DIR, name)
-        if os.path.exists(p):
-            return p
-    return None
+def fmt_date(iso):
+    """'2026-12-26T14:03:07Z' -> '2026-12-26 14:03 UTC' (unknown -> 'unknown date')."""
+    return (iso[:16].replace("T", " ") + " UTC") if iso else "unknown date"
 
 
 def preflight():
@@ -117,149 +90,192 @@ def preflight():
     except OSError:
         pass
     print("GPU        :", gpu or "NONE FOUND -> Runtime > Change runtime type > T4 GPU")
-    os.makedirs(STATE_DIR, exist_ok=True)
-    print("Local disk : %.0f GB free" % (shutil.disk_usage(STATE_DIR).free / 1e9))
-    print("Saved in   :", STATE_DIR, "(this Colab machine's disk; lost if the runtime is recycled -> use 'Save to Drive')")
+    os.makedirs(SCRATCH_DIR, exist_ok=True)
+    print("Local disk : %.0f GB free (token shards only)" % (shutil.disk_usage(SCRATCH_DIR).free / 1e9))
 
 
-# ----------------------------------------------------------------------------- Google Drive (only on request)
+# ----------------------------------------------------------------------------- Google Drive + runs
 def mount_drive():
-    if os.path.isdir(DRIVE_ROOT):
-        return True
+    """Training checkpoints live on Drive, so this is needed for train / test / export."""
+    if not os.path.isdir(DRIVE_ROOT):
+        try:
+            from google.colab import drive
+            drive.mount(f"{CONTENT}/drive")
+        except Exception as e:                   # not in Colab, or the user refused the pop-up
+            print(f"Could not mount Google Drive ({type(e).__name__}: {e}).")
+    if not os.path.isdir(DRIVE_ROOT):
+        print("Google Drive is needed to store the checkpoints. Run again and allow the Drive pop-up.")
+        return False
     try:
-        from google.colab import drive
-        drive.mount(f"{CONTENT}/drive")
-    except Exception as e:                       # not in Colab, or the user refused the pop-up
-        print(f"Could not mount Google Drive ({type(e).__name__}: {e}).")
-    return os.path.isdir(DRIVE_ROOT)
-
-
-def _drive_dir():
-    d = os.path.join(DRIVE_ROOT, DRIVE_FOLDER)
-    os.makedirs(d, exist_ok=True)
-    return d
-
-
-def _copy_atomic(src, dst):
-    tmp = dst + ".tmp"
-    shutil.copyfile(src, tmp)
-    if os.path.getsize(tmp) != os.path.getsize(src):
-        raise OSError("the copy is incomplete")
-    os.replace(tmp, dst)
-
-
-def drive_save_model(path=None):
-    """Ask for a name and copy a .model file to Google Drive (the .model extension is added automatically)."""
-    path = path or find_model()
-    if not path or not os.path.exists(path):
-        print("There is no .model file yet. Finish training (menu 1) or make one (menu 3) first.")
-        return None
-    print(f"Model file: {path} ({os.path.getsize(path) / 1e6:.0f} MB)")
-    if not mount_drive():
-        print("Drive is not available, so the model stays on this Colab machine only.")
-        return None
-    while True:
-        name = ask("Name for the file on Drive (.model is added automatically) [vslm]: ")
-        if name is None:
-            print("Not saved.")
-            return None
-        dst = os.path.join(_drive_dir(), sanitize_name(name, ".model") + ".model")
-        if os.path.exists(dst) and not yes(f"{os.path.basename(dst)} already exists on Drive. Overwrite? (y/n): "):
-            continue
-        break
-    try:
-        _copy_atomic(path, dst)
+        os.makedirs(base_dir(), exist_ok=True)
+        probe = os.path.join(base_dir(), ".write_test")
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.remove(probe)
     except OSError as e:
-        print(f"Saving to Drive FAILED: {e}")
-        return None
-    print(f"Saved to Google Drive: My Drive/{DRIVE_FOLDER}/{os.path.basename(dst)}")
-    return dst
+        print(f"Google Drive is not writable: {e}")
+        return False
+    return True
 
 
-def offer_drive_save(path=None):
-    path = path or find_model()
-    if not path:
-        return
-    if yes("\nSave the .model file to Google Drive? (y/n): "):
-        drive_save_model(path)
-    else:
-        print(f"OK. {path} stays on this Colab machine only (it disappears when the runtime is recycled).")
+def base_dir():
+    return os.path.join(DRIVE_ROOT, DRIVE_FOLDER)
 
 
-def backup_state():
-    """Copy the whole training state (checkpoint, tokenizer, ...) to Drive so training can be resumed later."""
-    if not os.path.isdir(STATE_DIR) or not checkpoints():
-        print("There is no training state to back up yet.")
-        return
-    if not mount_drive():
-        return
-    name = ask("Name for this backup [vslm]: ")
-    if name is None:
-        return
-    dst = os.path.join(_drive_dir(), sanitize_name(name, "_state") + "_state")
-    if os.path.exists(dst) and not yes(f"{os.path.basename(dst)} already exists on Drive. Overwrite? (y/n): "):
-        return
-    tmp = dst + ".tmp"
-    shutil.rmtree(tmp, ignore_errors=True)
-    print("Copying (a few GB, can take several minutes) ...", flush=True)
+def _read_json(path):
     try:
-        shutil.copytree(STATE_DIR, tmp, ignore=shutil.ignore_patterns("*.tmp", "*.local"))
-        shutil.rmtree(dst, ignore_errors=True)
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _checkpoints_in(d):
+    """[(path, step, sidecar)] of the training checkpoints inside a run folder, furthest-along first."""
+    out = []
+    for rel in ("autosave/vslm.checkpoint", "vslm.finished", "vslm.checkpoint"):
+        p = os.path.join(d, rel)
+        j = _read_json(p + ".json") if os.path.exists(p) else None
+        try:
+            out.append((p, int(j["data"]["step"]), j))
+        except (TypeError, KeyError, ValueError):
+            pass
+    return sorted(out, key=lambda t: -t[1])
+
+
+def scan_runs():
+    """All training runs found on Drive: [{name, dir, step, saved_at, finished, ckpt}], newest save first."""
+    base, runs = base_dir(), []
+    if not os.path.isdir(base):
+        return runs
+    dirs = [os.path.join(base, d) for d in sorted(os.listdir(base)) if os.path.isdir(os.path.join(base, d))]
+    for d in dirs + [base]:                       # the base folder itself: older runs saved before names existed
+        cks = _checkpoints_in(d)
+        if not cks:
+            continue
+        path, step, j = cks[0]
+        meta = (j or {}).get("meta", {})
+        runs.append(dict(name=meta.get("name") or ("vslm (old run)" if d == base else os.path.basename(d)),
+                         dir=d, step=step, saved_at=meta.get("saved_at"), ckpt=path,
+                         finished=path.endswith(".finished")))
+    return sorted(runs, key=lambda r: r["saved_at"] or "", reverse=True)
+
+
+def describe(r):
+    state = "finished/stopped" if r["finished"] else "in progress"
+    return f"{r['name']}   step {r['step']}   saved {fmt_date(r['saved_at'])}   ({state})"
+
+
+def choose_run(title, allow_new=False):
+    """Show the runs on Drive. Returns a run dict, "new" (when allow_new and chosen), or None."""
+    runs = scan_runs()
+    if not runs:
+        if allow_new:
+            return "new"
+        print("No training run found on Google Drive yet. Start one with menu 1.")
+        return None
+    print(f"\n{title}")
+    for i, r in enumerate(runs, 1):
+        print(f"  {i}. {describe(r)}")
+    if allow_new:
+        print(f"  {len(runs) + 1}. Start a NEW training")
+    elif len(runs) == 1:
+        print("  (only one run, using it)")
+        return runs[0]
+    while True:
+        raw = ask("Number: ")
+        if raw is None:
+            return None
+        if raw.isdigit() and 1 <= int(raw) <= len(runs):
+            return runs[int(raw) - 1]
+        if allow_new and raw.isdigit() and int(raw) == len(runs) + 1:
+            return "new"
+        print("Please type one of the numbers above.")
+
+
+def ask_new_name():
+    """Name for a new training run (asked once, when the run starts)."""
+    while True:
+        raw = ask("Name for this training (e.g. looper-v1): ")
+        if raw is None:
+            return None
+        name = sanitize_name(raw)
+        if os.path.exists(os.path.join(base_dir(), name)):
+            print(f"A run called '{name}' already exists on Drive. Pick another name.")
+            continue
+        if name != raw:
+            print(f"Using the name '{name}'.")
+        return name
+
+
+def model_path(run):
+    for p in (os.path.join(run["dir"], "vslm.model"), os.path.join(run["dir"], "vslm_raw.model")):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def publish_model(run, src):
+    """Copy the run's .model next to the run folders as <name>.model (easy to find and download)."""
+    name = sanitize_name(run["name"])
+    dst = os.path.join(base_dir(), name + ".model")
+    tmp = dst + ".tmp"
+    try:
+        shutil.copyfile(src, tmp)
         os.replace(tmp, dst)
     except OSError as e:
-        print(f"Backup FAILED: {e}")
-        return
-    print(f"Backed up to Google Drive: My Drive/{DRIVE_FOLDER}/{os.path.basename(dst)}")
-
-
-def restore_state():
-    """Copy a backup from Drive back to this machine (after a disconnect), then training can resume."""
-    if not mount_drive():
-        return
-    base = _drive_dir()
-    found = sorted(d for d in os.listdir(base) if d.endswith("_state") and os.path.isdir(os.path.join(base, d)))
-    if not found:
-        print("No backups found in My Drive/%s." % DRIVE_FOLDER)
-        return
-    for i, d in enumerate(found, 1):
-        print(f"  {i}. {d}")
-    pick = ask("Number to restore: ")
-    if not pick or not pick.isdigit() or not 1 <= int(pick) <= len(found):
-        print("Cancelled.")
-        return
-    if checkpoints() and not yes("This replaces the training state on this machine. Continue? (y/n): "):
-        return
-    shutil.rmtree(STATE_DIR, ignore_errors=True)
-    shutil.copytree(os.path.join(base, found[int(pick) - 1]), STATE_DIR)
-    print(f"Restored. Saved step on this machine: {saved_step()}")
+        print(f"Could not copy the model to {dst}: {e}")
+        return None
+    print(f"Model saved on Google Drive: My Drive/{DRIVE_FOLDER}/{name}.model  ({os.path.getsize(dst) / 1e6:.0f} MB)")
+    return dst
 
 
 # ----------------------------------------------------------------------------- training
 def train(steps=None, save_every=50, sample_every=20, sample_prompt="Once upon a time", max_hours=0,
           size="250m", compile=False, sft_when="finished"):
-    """Train / resume, then ask 'continue training?' until you say no. Fine-tunes + writes vslm.model at the end."""
+    """Pick a run to continue (or start a new named one), train, then ask 'continue training?' until you say no."""
+    if not mount_drive():
+        return
     preflight()
-    cur = saved_step()
-    if steps is None and cur is None:
+    run = choose_run("Training runs on Google Drive - continue one, or start a new one:", allow_new=True)
+    if run is None:
+        return
+    if run == "new":
+        name = ask_new_name()
+        if name is None:
+            return
         sz = ask("Model size: 250m (real), 100m (faster) or tiny (quick test, gibberish) [250m]: ")
         if sz is None:
             return
         size = sz.lower() if sz.lower() in ("250m", "100m", "tiny") else size
+        run = dict(name=name, dir=os.path.join(base_dir(), name), step=None)
+        print(f"\nNew training '{name}'. Its checkpoint will be kept in My Drive/{DRIVE_FOLDER}/{name}/ "
+              f"(each save replaces the previous one).")
+    else:
+        print(f"\nContinuing '{run['name']}' from step {run['step']}.")
+    persist = run["dir"]
+    os.makedirs(persist, exist_ok=True)
+
+    def current():
+        c = _checkpoints_in(persist)
+        return c[0][1] if c else None
+
+    cur = current()
     if steps is None:
         raw = ask(f"Total training steps{f' (already at step {cur})' if cur else ''} [1000]: ")
         if raw is None:
             return
         steps = int(raw) if raw.isdigit() and int(raw) > 0 else 1000
     print("\nWhat you will see: data prep (tokenizer + first shard, ~5-10 min), then 'step ...' lines with loss / speed /")
-    print("VRAM, a text sample after step 1, and a CHECKPOINT line every %d steps. '[alive] ...' lines mean it is" % save_every)
-    print("busy, not stuck. Press Stop to save and exit; the saved state resumes next time.\n")
+    print("VRAM, a text sample after step 1, and a CHECKPOINT line every %d steps (saved to Drive in the background," % save_every)
+    print("replacing the previous one). '[alive] ...' lines mean it is busy, not stuck. Press Stop to save and exit.\n")
     extra = ["--compile"] if compile else []
 
     def cmd(n, sft):
-        return [sys.executable, "-u", "vslm_engine.py", "--stage", "auto", "--persist", STATE_DIR,
-                "--datadir", SCRATCH_DIR, "--size", size, "--steps", str(n), "--save_every", str(save_every),
-                "--sampleevery", str(sample_every), "--sampleprompt", sample_prompt] + extra + [
-                "--max_hours", str(max_hours), "--sft_when", sft]
+        return [sys.executable, "-u", "vslm_engine.py", "--stage", "auto", "--persist", persist,
+                "--datadir", SCRATCH_DIR, "--size", size, "--run_name", run["name"], "--steps", str(n),
+                "--save_every", str(save_every), "--sampleevery", str(sample_every),
+                "--sampleprompt", sample_prompt] + extra + ["--max_hours", str(max_hours), "--sft_when", sft]
 
     sft_now = "defer" if sft_when == "finished" else sft_when   # fine-tune once, after the last 'continue?'
     target = steps
@@ -268,15 +284,16 @@ def train(steps=None, save_every=50, sample_every=20, sample_prompt="Once upon a
         print("Running:", " ".join(c), "\n", flush=True)
         rc = run_live(c)
         if rc != 0:
-            print(f"\nTraining process exited with code {rc}. Scroll up for the error (or read {STATE_DIR}/train.log).")
+            print(f"\nTraining process exited with code {rc}. Scroll up for the error (or read {persist}/train.log).")
             return
-        seen = saved_step()
+        seen = current()
         if seen is None:
             return
         done = seen >= target
         print("\n" + "=" * 70)
-        print(("TRAINING FINISHED at step %d." % seen) if done else ("TRAINING STOPPED at step %d of %d." % (seen, target)))
-        print("Your checkpoint: %s/vslm.finished" % STATE_DIR)
+        print(("TRAINING '%s' FINISHED at step %d." % (run["name"], seen)) if done else
+              ("TRAINING '%s' STOPPED at step %d of %d." % (run["name"], seen, target)))
+        print("Your checkpoint: %s" % persist)
         print("=" * 70)
         if not yes("Continue training? (y/n): "):
             if done and sft_when == "finished":
@@ -284,7 +301,7 @@ def train(steps=None, save_every=50, sample_every=20, sample_prompt="Once upon a
                 if run_live(cmd(seen, "finished")) != 0:
                     return
             elif not done:
-                print("\nOK. Start training again any time to continue from the saved checkpoint.")
+                print("\nOK. Start training again any time and pick this run to continue.")
                 return
             break
         default = 0 if done else target - seen
@@ -298,29 +315,33 @@ def train(steps=None, save_every=50, sample_every=20, sample_prompt="Once upon a
             print("Please type a whole number of steps, for example 500.")
         target = seen + int(raw)
         print(f"\nContinuing from step {seen} to step {target}.\n", flush=True)
-    offer_drive_save()
+    src = model_path(run)
+    if src:
+        publish_model(run, src)
 
 
-# ----------------------------------------------------------------------------- test / export / reset
+# ----------------------------------------------------------------------------- test / export / delete
 def test(prompts=None, temperature=0.7, top_k=40, top_p=0.95, repeat_penalty=1.1, max_new_tokens=160,
-         samples_per_prompt=2, seed=1337, interactive=False, model_file=None):
-    """Answer prompts with the .model if there is one, otherwise straight from the newest checkpoint."""
+         samples_per_prompt=2, seed=1337, interactive=False):
+    """Answer prompts with the chosen run's .model if there is one, otherwise straight from its checkpoint."""
+    if not mount_drive():
+        return
+    run = choose_run("Which run do you want to test?")
+    if run is None:
+        return
     prompts = prompts or DEFAULT_PROMPTS
-    model = model_file or find_model()
     cmd = [sys.executable, "vslm_engine.py", "--stage", "test", "--prompts", "||".join(prompts),
            "--temp", str(temperature), "--top_k", str(top_k), "--top_p", str(top_p), "--rep", str(repeat_penalty),
            "--max_new", str(max_new_tokens), "--samples", str(samples_per_prompt), "--seed", str(seed),
-           "--tok", os.path.join(STATE_DIR, "tok.json")]
+           "--tok", os.path.join(run["dir"], "tok.json")]
+    model = model_path(run)
     if model:
         cmd += ["--model", model]
         print("Testing", model, "\n", flush=True)
     else:
-        sft = os.path.join(STATE_DIR, "vslm_sft.finished")
-        ck = sft if os.path.exists(sft) else (checkpoints()[0][0] if checkpoints() else None)
-        if ck is None:
-            print("Nothing to test yet: there is no .model and no checkpoint. Train first (menu 1).")
-            return
-        cmd += ["--model", os.path.join(STATE_DIR, "none.model"), "--test_ckpt", ck]
+        sft = os.path.join(run["dir"], "vslm_sft.finished")
+        ck = sft if os.path.exists(sft) else run["ckpt"]
+        cmd += ["--model", os.path.join(run["dir"], "none.model"), "--test_ckpt", ck]
         print("No .model yet, so testing straight from the checkpoint", ck, "\n", flush=True)
     if interactive:
         cmd.append("--interactive")
@@ -329,46 +350,74 @@ def test(prompts=None, temperature=0.7, top_k=40, top_p=0.95, repeat_penalty=1.1
 
 
 def export(ckpt_file="auto", out_name="auto"):
-    """Turn a checkpoint into a .model file, then offer to save it to Drive."""
-    sft = os.path.join(STATE_DIR, "vslm_sft.finished")
+    """Turn a run's checkpoint into a .model file (saved as <name>.model on Drive)."""
+    if not mount_drive():
+        return
+    run = choose_run("Which run do you want to turn into a .model file?")
+    if run is None:
+        return
+    d = run["dir"]
+    sft = os.path.join(d, "vslm_sft.finished")
     if ckpt_file == "auto":
         if os.path.exists(sft):
-            ckpt, out = sft, os.path.join(STATE_DIR, "vslm.model")
-        elif checkpoints():
-            ckpt, out = checkpoints()[0][0], os.path.join(STATE_DIR, "vslm_raw.model")
-            print("NOTE: no chat-tuned checkpoint yet, so this exports the RAW pretrained one as vslm_raw.model.\n")
+            ckpt, out = sft, os.path.join(d, "vslm.model")
         else:
-            print("No checkpoint found. Train first (menu 1).")
-            return
+            ckpt, out = run["ckpt"], os.path.join(d, "vslm_raw.model")
+            print("NOTE: no chat-tuned checkpoint yet, so this exports the RAW pretrained one.\n")
     else:
-        ckpt = ckpt_file if os.path.isabs(ckpt_file) else os.path.join(STATE_DIR, ckpt_file)
-        out = os.path.join(STATE_DIR, "vslm.model" if "sft" in os.path.basename(ckpt) else "vslm_raw.model")
+        ckpt = ckpt_file if os.path.isabs(ckpt_file) else os.path.join(d, ckpt_file)
+        out = os.path.join(d, "vslm.model" if "sft" in os.path.basename(ckpt) else "vslm_raw.model")
     if out_name != "auto":
-        out = out_name if os.path.isabs(out_name) else os.path.join(STATE_DIR, out_name)
+        out = out_name if os.path.isabs(out_name) else os.path.join(d, out_name)
     if not os.path.exists(ckpt):
         print("Checkpoint not found:", ckpt)
         return
     print("Converting", ckpt, "->", out, "\n", flush=True)
     rc = run_live([sys.executable, "vslm_engine.py", "--stage", "export", "--ckpt", ckpt, "--out_model", out,
-                   "--tok", os.path.join(STATE_DIR, "tok.json")])
+                   "--tok", os.path.join(d, "tok.json")])
     if rc != 0:
         print("\nExport failed. Scroll up for the error.")
         return
     print(f"\nDone: {out} ({os.path.getsize(out) / 1e6:.0f} MB).")
-    offer_drive_save(out)
+    publish_model(run, out)
+
+
+def delete_run():
+    """Delete one training run (checkpoint, tokenizer, model) from Google Drive."""
+    if not mount_drive():
+        return
+    run = choose_run("Which run do you want to DELETE from Google Drive?")
+    if run is None:
+        return
+    typed = ask(f"This permanently deletes everything of '{run['name']}'. Type its name to confirm: ")
+    if typed != run["name"]:
+        print("Cancelled.")
+        return
+    if run["dir"] == base_dir():                  # an old run stored directly in My Drive/vslm
+        for f in os.listdir(run["dir"]):
+            p = os.path.join(run["dir"], f)
+            if os.path.isfile(p) and f.startswith(("vslm", "tok", "val", "sft_done", "train.log")):
+                os.remove(p)
+        shutil.rmtree(os.path.join(run["dir"], "autosave"), ignore_errors=True)
+    else:
+        shutil.rmtree(run["dir"], ignore_errors=True)
+    pub = os.path.join(base_dir(), sanitize_name(run["name"]) + ".model")
+    if os.path.exists(pub) and yes(f"Also delete {os.path.basename(pub)}? (y/n): "):
+        os.remove(pub)
+    print("Deleted.")
 
 
 def reset(delete_code=False, delete_drive=False):
-    """Delete the training state and scratch data (and optionally the downloaded code / the Drive folder)."""
+    """Delete the local scratch data (and optionally the downloaded code / the whole Drive folder)."""
     for _d in (CONTENT, "/"):                    # never stand inside a folder we are about to delete
         try:
             os.chdir(_d)
             break
         except OSError:
             pass
-    targets = [STATE_DIR, SCRATCH_DIR] + ([REPO_DIR] if delete_code else [])
+    targets = [SCRATCH_DIR] + ([REPO_DIR] if delete_code else [])
     if delete_drive:
-        targets.append(os.path.join(DRIVE_ROOT, DRIVE_FOLDER))
+        targets.append(base_dir())
     for p in targets:
         if os.path.isdir(p):
             shutil.rmtree(p, ignore_errors=True)
@@ -381,12 +430,11 @@ def reset(delete_code=False, delete_drive=False):
 # ----------------------------------------------------------------------------- the menu (cell 1)
 MENU = """
 ==================== VSLM-1 menu ====================
-  1  Train (or continue training)
+  1  Train: continue a saved run, or start a new named one
   2  Test prompts (uses the .model, or the checkpoint if there is no .model yet)
-  3  Make a .model file from the checkpoint (then offers to save it to Google Drive)
-  4  Save the .model to Google Drive (you choose the name)
-  5  Back up / restore the training state on Google Drive (protects against a Colab disconnect)
-  6  Reset: delete all training progress on this machine
+  3  Make a .model file from a run's checkpoint (saved on Google Drive as <name>.model)
+  4  Delete a training run from Google Drive
+  5  Clean the temporary data on this machine (token shards; your runs on Drive are untouched)
   0  Quit the menu
 """
 
@@ -394,13 +442,10 @@ MENU = """
 def menu():
     os.chdir(REPO_DIR)
     while True:
-        cur, mdl = saved_step(), find_model()
         print(MENU)
-        print(f"  saved training step: {cur if cur is not None else 'none'}   |   .model: "
-              f"{os.path.basename(mdl) if mdl else 'none'}")
-        choice = ask("Choose 0-6: ")
+        choice = ask("Choose 0-5: ")
         if choice is None or choice in ("0", "q", "quit", "exit"):
-            print("Menu closed. Run this cell again to open it. (Your files stay until the Colab runtime is recycled.)")
+            print("Menu closed. Run this cell again to open it. (Your checkpoints stay on Google Drive.)")
             return
         try:
             if choice == "1":
@@ -410,18 +455,12 @@ def menu():
             elif choice == "3":
                 export()
             elif choice == "4":
-                drive_save_model()
+                delete_run()
             elif choice == "5":
-                sub = ask("b = back up to Drive, r = restore from Drive: ")
-                if sub and sub.lower().startswith("b"):
-                    backup_state()
-                elif sub and sub.lower().startswith("r"):
-                    restore_state()
-            elif choice == "6":
-                if yes("Delete ALL training progress and the .model on this machine? (y/n): "):
+                if yes("Delete the temporary token shards on this machine? (y/n): "):
                     reset()
             else:
-                print("Please type a number from 0 to 6.")
+                print("Please type a number from 0 to 5.")
         except KeyboardInterrupt:
             print("\nBack to the menu.")
         os.chdir(REPO_DIR)

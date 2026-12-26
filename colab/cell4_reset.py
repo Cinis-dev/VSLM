@@ -1,8 +1,8 @@
 # =============================================================================
-# CELL 4 (optional) - FULL RESET (deletes the training progress on this machine; the cells stay)
+# CELL 4 (optional) - CLEAN UP (deletes temporary data on this machine; your runs on Google Drive are kept)
 # =============================================================================
 DELETE_CODE = True       # also delete the downloaded code (run cell 1 afterwards to get the newest)
-DELETE_DRIVE = False     # True = ALSO delete the My Drive/vslm folder (saved models and backups). Needs Drive mounted.
+DELETE_DRIVE = False     # True = ALSO delete the whole My Drive/vslm folder (ALL runs and models!). Needs Drive mounted.
 
 import importlib
 import sys

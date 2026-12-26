@@ -17,16 +17,25 @@ Cell 1 downloads the code and opens a text **menu**. You type a number:
 
 | Menu | What it does |
 |---|---|
-| `1` | Train (or continue training). Autosaves to the Colab disk. When it finishes or you stop it: `Continue training? (y/n)`, then `How many more steps?` |
-| `2` | Test prompts - uses the `.model`, or the checkpoint if there is no `.model` yet |
-| `3` | Make a `.model` from the checkpoint, then offers to save it to Google Drive |
-| `4` | Save the `.model` to Google Drive (it asks for a name, `.model` is added automatically) |
-| `5` | Back up / restore the whole training state on Google Drive |
-| `6` | Reset: delete all training progress on this machine |
+| `1` | Train. Lists your saved runs by name (with step and save date) and a last option **Start a NEW training**. A new run asks for its name once, then size and steps. When it finishes or you stop it: `Continue training? (y/n)`, then `How many more steps?` |
+| `2` | Test prompts on a run - uses its `.model`, or its checkpoint if there is no `.model` yet |
+| `3` | Make a `.model` from a run's checkpoint (saved on Drive as `<name>.model`) |
+| `4` | Delete a run from Google Drive (type its name to confirm) |
+| `5` | Clean the temporary token shards on this machine |
 
-Everything is kept on the Colab machine's own disk (`/content/vslm_state/`). Google Drive is used only
-when you choose to save something. **The Colab disk disappears when the runtime is recycled or
-disconnected**, so save the `.model` (menu `4`) and, on long runs, back up the training state (menu `5`).
+**Names and checkpoints.** Every training run has a name you choose when you start it. Its checkpoint is
+kept on Google Drive in `My Drive/vslm/<name>/`, and every save **replaces the previous one**, so Drive
+holds exactly one checkpoint per run. The run name and the save date are stored inside the checkpoint file.
+When you start training and checkpoints exist, you get a list such as:
+
+```
+1. looper-v1   step 1200   saved 2026-12-26 14:03 UTC   (in progress)
+2. tiny-test   step 20     saved 2026-12-25 09:10 UTC   (finished/stopped)
+3. Start a NEW training
+```
+
+Pick a number to continue that run, or the last one to start a new training. Google Drive must be mounted:
+allow the pop-up when it appears. Only temporary token shards stay on the Colab disk.
 
 Colab cannot create notebook cells from code, which is why one menu cell does everything. Cells 2-5
 further down are optional: the same actions as separate cells with settings you edit in code (set
@@ -200,8 +209,8 @@ thing with settings in code.
 
 ## Step 2 - Train (menu `1`, or optional Cell 2)
 
-In the menu it asks the model size (first time only) and the total steps. The optional Cell 2 has the same
-settings in code: **the line you normally change is `STEPS`**.
+In the menu it asks which run to continue (or the name for a new one, plus its model size) and the total
+steps. The optional Cell 2 has the same settings in code: **the line you normally change is `STEPS`**.
 
 <!-- CELL2:START -->
 ```python
@@ -256,20 +265,20 @@ What happens next (keep the tab open - Colab stops idle or closed sessions):
    `SAMPLE_EVERY = 0` to turn them off.
 4. Every `SAVE_EVERY` steps (and when you press Stop, hit `MAX_HOURS`, or finish) it prints
    a `=== CHECKPOINT at step N ... ===` block, then `checkpoint written locally ...` and, a bit later,
-   the file size - that is the autosave on the Colab disk. The whole output is also saved to
-   `/content/vslm_state/train.log`.
+   `checkpoint copied to ...` - the checkpoint is written to the fast local disk, then copied to Drive in the
+   background, replacing the previous one. The whole output is also saved as `train.log` in the run's folder.
 5. When step `STEPS` is reached (or you press Stop) the end state is saved as `vslm.finished` (autosaves live in
    the `autosave` folder and are removed). It then asks `Continue training? (y/n)`. `y` asks `How many more
-   steps?` and trains on; `n` runs the fine-tuning (SFT), writes `vslm.model`, then asks
-   `Save the .model file to Google Drive? (y/n)` and, if yes, the name for the file (`.model` is added for you).
+   steps?` and trains on; `n` runs the fine-tuning (SFT), writes the `.model` and saves it on Drive as
+   `<name>.model`.
 
 Starting training again later:
 
 - **Checkpoint already at `STEPS` and fine-tuning done:** prints `nothing to do` and exits.
 - **You raised `STEPS`** (e.g. from 1000 to 1500): prints `RESUMING from ...`, continues from the saved
   step and trains up to the new `STEPS`, then fine-tunes again and overwrites `vslm.model`.
-- **You stopped early / the session died:** run Cell 1 and menu `1` again (same machine), or restore your Drive backup first (menu `5`). It
-  continues from the last saved checkpoint. You lose at most the work since the last save.
+- **You stopped early / the session died:** run Cell 1, choose menu `1` and pick your run. It
+  continues from the last checkpoint on Drive. You lose at most the work since the last save.
 - **You want to stop cleanly:** press the cell's Stop button (it asks the trainer to save first), or
   set `MAX_HOURS = 10` before running so it saves and stops by itself before the Colab time limit.
 
@@ -301,7 +310,7 @@ Training already writes `vslm.model` when you answer `n` to `Continue training?`
 - you chose `SFT_WHEN = "never"` and want a `.model` from the raw checkpoint, or
 - you want to export a specific checkpoint yourself.
 
-After the export it asks whether to save the `.model` to Google Drive and under what name.
+The `.model` is saved on Drive as `<name>.model`; menu `3` first asks which run.
 
 <!-- CELL5:START -->
 ```python
@@ -323,8 +332,8 @@ v.export(ckpt_file=CKPT_FILE, out_name=OUT_FILE)
 
 With the defaults (`CKPT_FILE = "auto"`, `OUT_FILE = "auto"`):
 
-- `vslm_sft.finished` exists -> writes `/content/vslm_state/vslm.model` (chat-tuned).
-- only `vslm.finished` (or the autosave) exists -> writes `/content/vslm_state/vslm_raw.model` and tells you it is the raw
+- `vslm_sft.finished` exists -> writes `vslm.model` in the run's folder (chat-tuned) and `<name>.model` next to the folders.
+- only `vslm.finished` (or the autosave) exists -> writes `vslm_raw.model` and tells you it is the raw
   model, not chat-tuned.
 
 You should see `Converting ... -> ...`, then `exported ... (XXX MB, fp16, tokenizer embedded)` and
@@ -334,8 +343,8 @@ You should see `Converting ... -> ...`, then `exported ... (XXX MB, fp16, tokeni
 
 ## Step 4 - Test prompts (menu `2`, or optional Cell 3)
 
-The menu uses the default prompts and sampling settings. Cell 3 lets you edit them. Both use
-`vslm.model` if it exists and **otherwise the newest checkpoint**, so you can test before any `.model`
+The menu uses the default prompts and sampling settings. Cell 3 lets you edit them. Both ask which run
+to test and use its `.model` if it exists and **otherwise its newest checkpoint**, so you can test before any `.model`
 exists. Each prompt gets `SAMPLES_PER_PROMPT` different answers.
 
 <!-- CELL3:START -->
@@ -397,7 +406,7 @@ Both options need Python 3.10+ with `torch` and `tokenizers` (`python -m pip ins
 
 ### Option A - Windows app (`windows app/`, Tauri)
 
-1. In Google Drive open `My Drive/vslm/` and download your **`.model`** file (about 0.5 GB) into any folder,
+1. In Google Drive open `My Drive/vslm/` and download **`<name>.model`** (about 0.5 GB) into any folder,
    e.g. `C:\Users\You\vslm_model\`.
 2. Open **VSLM-1** from the Start Menu. If it is not installed yet, run
    `windows app/src-tauri/target/release/bundle/nsis/VSLM-1_0.1.0_x64-setup.exe` (or the portable
@@ -414,7 +423,7 @@ Details: `windows app/README.md`.
 
 ### Option B - Console chat (`running engine/`, any OS)
 
-1. Download your **`.model`** into any folder on your computer.
+1. Download **`<name>.model`** into any folder on your computer.
 2. Open the `running engine` folder from this repository:
    - **Windows:** double-click `run_chat.bat` (installs `torch` and `tokenizers` if they are missing).
    - **Any system / terminal:** `cd "running engine"` then `python chat.py` (or `./run_chat.sh`).
@@ -429,42 +438,21 @@ Details: `running engine/README.md`.
 
 ---
 
-## Starting over - reset (menu `6`, or optional Cell 4)
+## Deleting and cleaning up (menu `4` / `5`, or optional Cell 4)
 
-Run this only when you want to erase the training progress on this machine and start from zero.
-
-<!-- CELL4:START -->
-```python
-# =============================================================================
-# CELL 4 (optional) - FULL RESET (deletes the training progress on this machine; the cells stay)
-# =============================================================================
-DELETE_CODE = True       # also delete the downloaded code (run cell 1 afterwards to get the newest)
-DELETE_DRIVE = False     # True = ALSO delete the My Drive/vslm folder (saved models and backups). Needs Drive mounted.
-
-import importlib
-import sys
-sys.path.insert(0, "/content/vslm/colab")
-import vslm_colab as v
-importlib.reload(v)
-
-v.reset(delete_code=DELETE_CODE, delete_drive=DELETE_DRIVE)
-print("Run cell 1 to download the newest code and start again.")
-```
-<!-- CELL4:END -->
-
-- It deletes `/content/vslm_state` (checkpoints, `.model`) and `/content/vslm_data` (token shards, tokenizer
-  copy, validation data). Cell 4 also deletes `/content/vslm` (code) when `DELETE_CODE = True`; run Cell 1
-  afterwards to download it again.
-- Things you saved to Google Drive (`My Drive/vslm/`) are kept unless `DELETE_DRIVE = True` in Cell 4.
-- **Careful:** anything not saved to Drive is gone for good. Save your `.model` first (menu `4`).
+- Menu `4` deletes one run from Google Drive (checkpoints, tokenizer, model); you must type the run's name.
+- Menu `5` (and Cell 4) removes the temporary token shards on this machine (`/content/vslm_data`). Cell 4
+  can also delete the downloaded code (`DELETE_CODE`, run Cell 1 afterwards) and, with
+  `DELETE_DRIVE = True`, the **whole** `My Drive/vslm` folder.
+- **Careful:** deleting from Drive is permanent. Download your `.model` first if you want to keep it.
 
 ---
 
 ## Quick checklist
 
 - [ ] Colab runtime is set to T4 GPU.
-- [ ] Ran Cell 1 (`Code ready in /content/vslm`, menu appears).
-- [ ] Menu `1`: trained until `TRAINING FINISHED`, answered `n`, and `vslm.model` was made.
-- [ ] Saved the `.model` to Google Drive (it asked for a name) - or menu `4` later.
+- [ ] Ran Cell 1 (`Code ready in /content/vslm`, menu appears) and allowed the Google Drive pop-up.
+- [ ] Menu `1`: started a new training with a name, trained until `TRAINING ... FINISHED`, answered `n`.
+- [ ] `My Drive/vslm/<name>.model` exists on Drive.
 - [ ] Menu `2`: got answers to the test prompts.
 - [ ] Downloaded the `.model`, added its folder to the Windows app (or started `running engine`) and chatted.

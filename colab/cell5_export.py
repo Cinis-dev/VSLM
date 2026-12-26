@@ -1,5 +1,5 @@
 # =============================================================================
-# CELL 5 (optional) - MAKE A .model FILE FROM A CHECKPOINT (then it offers to save it to Google Drive)
+# CELL 5 (optional) - MAKE A .model FILE FROM A CHECKPOINT (saved on Google Drive as <name>.model)
 # =============================================================================
 CKPT_FILE = "auto"   # "auto" = the chat-tuned checkpoint if it exists, else the newest pretraining checkpoint (raw)
 OUT_FILE = "auto"    # "auto" = vslm.model (chat-tuned) or vslm_raw.model (raw); or a name like "my_model.model"

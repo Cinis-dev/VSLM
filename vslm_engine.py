@@ -722,7 +722,9 @@ def stage_train(args, device):
         data = dict(step=step, shard=reader.shard, offset=reader.offset,
                     docs_at_shard_start=info.get(str(reader.shard)))
         meta = dict(steps=step, tokens_seen=step * tps, total_steps_plan=total_steps,
-                    total_tokens_plan=total_tokens, warmup_steps=warm, size=args.size, stage="pretrain")
+                    total_tokens_plan=total_tokens, warmup_steps=warm, size=ck_meta.get("size", args.size),
+                    stage="pretrain", name=args.run_name or ck_meta.get("name") or "vslm",
+                    saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))   # shown in the run list
         obj = {"format": CKPT_FMT, "version": 1, "stage": "pretrain", "cfg": cfg,
                "state": model.state_dict(), "opt": opt.state_dict(), "data": data, "meta": meta}
         if tok_text:
@@ -1532,6 +1534,8 @@ def stage_selftest(args, device):
         assert ck["meta"]["steps"] == 30 and ck["data"]["step"] == 30, ck["meta"]
         assert ck["meta"]["total_steps_plan"] == 30 and ck["data"]["docs_at_shard_start"] is not None
         assert ck["meta"]["warmup_steps"] == 3 and "tokenizer" in ck, ck["meta"]
+        assert ck["meta"]["name"] and ck["meta"]["saved_at"].endswith("Z"), ck["meta"]      # name + date inside the file
+        assert json.loads(read_text("t.checkpoint.json"))["meta"]["saved_at"] == ck["meta"]["saved_at"]
         del ck
         print("ok: step-driven training saved a self-contained checkpoint (tokenizer embedded)", flush=True)
         try:
@@ -1703,6 +1707,7 @@ def main():
     ap.add_argument("--persona", type=int, default=12000)
     ap.add_argument("--sft_lr", type=float, default=4e-5)
     ap.add_argument("--seed", type=int, default=1337)
+    ap.add_argument("--run_name", default="", help="name stored inside the checkpoint (shown in the run list)")
     ap.add_argument("--no_log_file", action="store_true", help="auto: do not write train.log next to the checkpoint")
     args = ap.parse_args()
     if sys.platform.startswith("linux"):      # less fragmentation => larger micro-batches fit, fewer OOM retries

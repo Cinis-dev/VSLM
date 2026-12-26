@@ -1,7 +1,8 @@
 # =============================================================================
 # CELL 1 - THE ONLY CELL YOU NEED: downloads the code, then opens a menu (train / test / .model / Drive / reset)
 # =============================================================================
-# Everything is kept on this Colab machine's disk. Google Drive is used only when YOU choose to save something.
+# Every training run has a name you choose. Its checkpoint is kept on Google Drive (My Drive/vslm/<name>/), and each
+# save replaces the previous one. Only temporary token shards stay on the Colab disk.
 AUTO_MENU = True     # True = open the menu below.  False = only download the code (then use cells 2-5 if you added them)
 
 REPO_URL = "https://github.com/Cinis-dev/VSLM.git"   # <- your repository

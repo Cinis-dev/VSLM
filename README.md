@@ -8,9 +8,10 @@ into a small chat model. The project is about building and training a compact lo
 data prep, training, checkpoints, export and local chat.
 
 - **Train on Google Colab** by pasting ONE cell (Cell 1). It downloads the code and opens a menu:
-  train, test, make a `.model`, save to Google Drive, reset.
-- **Everything stays on the Colab machine's own disk.** Google Drive is used only when you choose to
-  save a `.model` (you pick its name) or back up the training state.
+  train, test, make a `.model`, delete a run, clean up.
+- **Every training run has a name** you choose when you start it. Its checkpoint is saved on **Google Drive**
+  (`My Drive/vslm/<name>/`) and **each save replaces the previous one**, so Drive always holds exactly one
+  checkpoint per run. The name and the save date are stored inside the checkpoint file.
 - **Chat on your own computer** with the [`running engine`](running%20engine/README.md) folder or the
   [`windows app`](windows%20app/README.md) (Tauri): drop in the folder containing your `.model` file and
   just talk to it.
@@ -22,25 +23,33 @@ data prep, training, checkpoints, export and local chat.
 1. Open a blank notebook: **https://colab.research.google.com/#create=true**
 2. **Set the runtime to a GPU:** `Runtime` -> `Change runtime type` -> `T4 GPU` -> `Save`.
 3. Paste the code of **Cell 1** (further down) into the first cell and run it. That is all you have to
-   paste: it downloads the newest code and shows a menu where you type a number:
+   paste: it downloads the newest code and shows a menu where you type a number (allow the Google Drive
+   pop-up when it appears):
 
    | Menu | What it does |
    |---|---|
-   | `1` | Train (or continue training). Asks for the number of steps, then asks `Continue training? (y/n)` when it finishes or you stop it. |
-   | `2` | Test prompts. Uses the `.model` if there is one, **otherwise the checkpoint**, so you can test before any `.model` exists. |
-   | `3` | Make a `.model` file from the checkpoint, then offers to save it to Google Drive. |
-   | `4` | Save the `.model` to Google Drive: it asks for a name and adds `.model` automatically. |
-   | `5` | Back up / restore the training state on Google Drive (protects against a Colab disconnect). |
-   | `6` | Reset: delete all training progress on this machine. |
+   | `1` | Train. Lists your saved runs by name (with step and save date) and a last option **Start a NEW training**. A new run asks for its **name** once, then size and steps. When it finishes or you stop it: `Continue training? (y/n)`, then `How many more steps?` |
+   | `2` | Test prompts on a run. Uses its `.model`, **otherwise its checkpoint**, so you can test before any `.model` exists. |
+   | `3` | Make a `.model` file from a run's checkpoint (saved on Drive as `<name>.model`). |
+   | `4` | Delete a run from Google Drive (asks you to type its name). |
+   | `5` | Clean the temporary token shards on this machine. |
 
-4. When training ends and you answer `n` to `Continue training?`, it makes the chat model
-   (`vslm.model`) and asks `Save the .model file to Google Drive? (y/n)` and then the name.
-5. Download the `.model` from Google Drive (`My Drive/vslm/`) and chat with it locally using the
+4. Starting a training (menu `1`): if checkpoints already exist you see a list like
+
+   ```
+   1. looper-v1   step 1200   saved 2026-12-26 14:03 UTC   (in progress)
+   2. tiny-test   step 20     saved 2026-12-25 09:10 UTC   (finished/stopped)
+   3. Start a NEW training
+   ```
+
+   Pick a number to continue that run, or the last option for a new one (it then asks for the name).
+5. When training ends and you answer `n` to `Continue training?`, it makes the chat model and saves it on
+   Drive as **`<name>.model`** (`My Drive/vslm/<name>.model`).
+6. Download the `.model` from Google Drive and chat with it locally using the
    [`windows app`](windows%20app/README.md) or the [`running engine`](running%20engine/README.md) folder.
 
-> **Important:** the Colab disk is erased when the runtime is recycled or disconnected. Anything you did
-> not save to Google Drive (menu `4` for the model, menu `5` for the training state) is lost then.
-> Training progress is autosaved to the Colab disk only.
+> **If Colab disconnects:** the checkpoint on Drive is at most `SAVE_EVERY` steps old (default 50, about
+> 10-15 minutes). Open Cell 1 again, choose menu `1` and pick your run: it continues from the last save.
 
 **Why the menu?** Colab does not let code create new notebook cells, so one cell with a menu is the way
 to "paste one cell and have everything". The notebook `VSLM_Colab.ipynb` and Cells 2-5 below are
@@ -48,9 +57,9 @@ optional: the same actions as separate cells with settings you edit in code. If 
 `AUTO_MENU = False` in Cell 1.
 Step-by-step details: [`INSTRUCTIONS.md`](INSTRUCTIONS.md).
 
-> First time? In menu `1` choose size `tiny` and `20` steps: a few minutes to check the whole pipeline
-> works. Replies from the tiny model are gibberish; it only proves the pipeline runs. Then reset (menu `6`)
-> and start the real 250M run.
+> First time? In menu `1` start a new training named e.g. `smoke-test` with size `tiny` and `20` steps:
+> a few minutes to check the whole pipeline works. Replies from the tiny model are gibberish; it only
+> proves the pipeline runs. Delete it afterwards with menu `4`.
 
 ---
 
@@ -59,7 +68,8 @@ Step-by-step details: [`INSTRUCTIONS.md`](INSTRUCTIONS.md).
 ### Cell 1 - The only cell you need (download + menu)
 
 - Clones `https://github.com/Cinis-dev/VSLM.git` to `/content/vslm` the first time, or force-updates
-  the existing copy to the newest `main` on later runs. It does **not** mount Google Drive.
+  the existing copy to the newest `main` on later runs. Google Drive is mounted later, by the menu, when you
+  train / test / export.
 - Self-repairing: a leftover/broken `/content/vslm` folder is replaced, clones go into a temporary
   folder first, and if `git` still fails it falls back to downloading `main` as a `.zip` over HTTPS.
 - Installs `tokenizers` and `datasets` (PyTorch is already on Colab).
@@ -211,7 +221,7 @@ if AUTO_MENU:
 ```
 <!-- CELL1:END -->
 
-### Cell 2 (optional) - Train with settings you edit in code (same as menu `1`)
+### Cell 2 (optional) - Train with settings you edit in code (same as menu `1`; it still asks which run)
 
 `STEPS` is the **total number of training steps** you want. Training is resumable, so raising `STEPS`
 later continues from the saved checkpoint instead of starting over.
@@ -236,12 +246,12 @@ What happens when you run it:
   continues it with (up to 80 new tokens, does not affect training). During the fine-tuning at the end
   it prints a `CHAT SAMPLE` block (`you> ...` / `VSLM-1> ...`) for the same prompt, also right after SFT
   step 1 and then every `SAMPLE_EVERY` steps. Set `SAMPLE_EVERY = 0` to turn samples off.
-- **Autosave:** the mid-training autosave (`autosave/vslm.checkpoint` on the Colab disk) is written every `SAVE_EVERY` steps. When training finishes, you press Stop, or `MAX_HOURS` is reached, the end state is saved as **`vslm.finished`** and the autosave is deleted. It prints
-  a `=== CHECKPOINT ... ===` block, `checkpoint written locally ...`, and the file size. A save that gets interrupted mid-write is
+- **Autosave:** the checkpoint is saved every `SAVE_EVERY` steps to `My Drive/vslm/<name>/autosave/vslm.checkpoint`. It is written to the fast local disk first and copied to Drive in the background (atomic replace), so training does not wait for Drive and the older checkpoint is replaced, never piled up. The run name and the save date are stored inside it. When training finishes, you press Stop, or `MAX_HOURS` is reached, the end state is saved as **`vslm.finished`** and the autosave is deleted. It prints
+  a `=== CHECKPOINT ... ===` block, `checkpoint written locally ...`, then `checkpoint copied to ...` when the copy to Drive is done. A save that gets interrupted mid-write is
   never corrupted (atomic write).
 - **When `STEPS` is reached (or you press Stop):** it asks `Continue training? (y/n)`. `y` asks `How many more
   steps?` and trains on. `n` fine-tunes the model for chat, writes `vslm.model` (chat-ready, about 0.5 GB)
-  and asks whether to save it to Google Drive (and under what name).
+  and saves it on Drive as `<name>.model`.
 - **Run it again:** if the checkpoint is already at `STEPS`, it does nothing (unless fine-tuning has
   not finished yet). If you raise `STEPS`, it resumes exactly where it stopped.
 - **Stopping early:** press Stop, or set `MAX_HOURS` (e.g. `10`) to save and stop cleanly after that
@@ -252,7 +262,7 @@ Knobs at the top (only `STEPS` normally needs editing):
 | Setting | Default | Meaning |
 |---|---|---|
 | `STEPS` | `1000` | Total optimizer steps to train. Raise it later to train longer. |
-| `SAVE_EVERY` | `50` | Autosave `autosave/vslm.checkpoint` every N steps (about 10-15 min on a T4). |
+| `SAVE_EVERY` | `50` | Save the checkpoint to Drive every N steps (about 10-15 min on a T4); it replaces the previous one. |
 | `SAMPLE_EVERY` | `20` | Print a sample right after step 1, then every N training steps (`0` = off). Also printed at the last step and during fine-tuning. |
 | `SAMPLE_PROMPT` | `"Once upon a time"` | Prompt for those samples: pretraining continues it as text, fine-tuning answers it as a chat message. |
 | `MAX_HOURS` | `0` | `0` = no limit; e.g. `10` = save and stop cleanly after 10 hours. |
@@ -265,7 +275,7 @@ Rough T4 timing (estimate, 250M size, 65536 tokens per step): originally about 1
 The speed-ups (bigger micro-batch when memory allows, data prep at
 lower CPU priority, smaller first shard, optional `torch.compile`) can make this quicker; watch the `tok/s`,
 `TFLOPs` and `eta` printed in your own run. You can split it over as many
-Colab sessions as you like if you back up the training state to Drive (menu `5`) before the runtime ends.
+Colab sessions as you like: pick your run in menu `1` to continue.
 
 <!-- CELL2:START -->
 ```python
@@ -353,16 +363,16 @@ v.test(prompts=PROMPTS, temperature=TEMPERATURE, top_k=TOP_K, top_p=TOP_P, repea
 ```
 <!-- CELL3:END -->
 
-### Cell 4 (optional) - Full reset (same as menu `6`, plus options)
+### Cell 4 (optional) - Clean up (menu `5`, plus options)
 
-Deletes the training progress on this machine: `/content/vslm_state` (checkpoints, `.model`),
-`/content/vslm_data` (token shards, tokenizer, validation data) and, with `DELETE_CODE = True`, the
-downloaded code. Run Cell 1 afterwards to download the code fresh.
+Deletes the temporary data on this machine: `/content/vslm_data` (token shards, tokenizer, validation data)
+and, with `DELETE_CODE = True`, the downloaded code (run Cell 1 afterwards to get it again).
 
-- `DELETE_DRIVE = False` (default): your saved models and backups in `My Drive/vslm/` are kept.
-- `DELETE_DRIVE = True`: also deletes that Drive folder (Drive must be mounted).
+- `DELETE_DRIVE = False` (default): your runs and models in `My Drive/vslm/` are kept.
+- `DELETE_DRIVE = True`: also deletes the **whole** `My Drive/vslm` folder (all runs and models).
+- To delete a single run use menu `4`.
 
-> **Warning:** anything not saved to Google Drive is gone for good after a reset.
+> **Warning:** `DELETE_DRIVE = True` permanently deletes every run and model.
 
 <!-- CELL4:START -->
 ```python
@@ -385,8 +395,8 @@ print("Run cell 1 to download the newest code and start again.")
 
 ### Cell 5 (optional) - Make a `.model` file from a checkpoint (same as menu `3`)
 
-Exports a checkpoint into a standalone `.model` file (fp16 weights + tokenizer embedded, about
-0.5 GB), then asks whether to save it to Google Drive and under what name.
+Exports a run's checkpoint into a standalone `.model` file (fp16 weights + tokenizer embedded, about
+0.5 GB) and saves it on Drive as `<name>.model`.
 
 - `CKPT_FILE = "auto"`: picks `vslm_sft.finished` (chat-tuned) if it exists, otherwise
   `vslm.finished` (raw pretrained, saved as `vslm_raw.model` with a note).
@@ -417,30 +427,32 @@ v.export(ckpt_file=CKPT_FILE, out_name=OUT_FILE)
 
 ---
 
-## Files on the Colab disk (`/content/vslm_state/`)
+## Files on Google Drive (`My Drive/vslm/`)
+
+`My Drive/vslm/<name>.model` is the chat-ready model of a run (download this one). Everything of a run is in
+its folder `My Drive/vslm/<name>/`:
 
 | File | Size (250M) | What it is |
 |---|---|---|
 | `vslm.model` | ~0.5 GB | **Chat-ready model**: fp16 weights + config + tokenizer in one file. Download this one. |
 | `vslm.finished` | ~3 GB | End state of training (finished or stopped): weights + optimizer + data position + tokenizer. Used to resume training. |
-| `autosave/vslm.checkpoint` | ~3 GB | Mid-training autosave; removed when `vslm.finished` is written. |
+| `autosave/vslm.checkpoint` | ~3 GB | Mid-training save (name + date inside). Every save replaces it; removed when `vslm.finished` is written. |
 | `vslm.finished.json` | tiny | Sidecar with step, config and data position (readable without loading the big file). |
 | `vslm_sft.finished` | ~1 GB | Fine-tuned (chat) state. Input for Cell 5. |
 | `vslm_raw.model` | ~0.5 GB | Raw pretrained model without fine-tuning (only when SFT did not run). |
 | `sft_done.json` | tiny | Marker: fine-tuning for this step is already done (so re-running Cell 2 skips it). |
 | `tok.json`, `val.npy` | small | Tokenizer + validation data. Must stay next to the checkpoint to resume pretraining. |
 
-Keep about **10 GB free** on the Colab disk for the 250M model (the autosave, the finished checkpoint, the
-SFT checkpoint and the model coexist for a moment). On Google Drive only what you choose to save appears,
-in `My Drive/vslm/`: `<name>.model` files and `<name>_state` backup folders.
+Keep about **10 GB free** on Google Drive per run for the 250M model (the checkpoint is replaced through a
+temporary copy while saving, and the finished checkpoint, the SFT checkpoint and the model coexist).
 
 File types:
 
-- **`.checkpoint` / `.finished`** - full training state, used to CONTINUE training. Big. `.checkpoint` = mid-training autosave, `.finished` = the end state when training finished or was stopped. Not loaded by the chat app.
+- **`.checkpoint` / `.finished`** - full training state (with the run name and save date inside), used to CONTINUE training. Big. `.checkpoint` = mid-training save, `.finished` = the end state when training finished or was stopped. Not loaded by the chat app.
 - **`.model`** - inference file used by the test menu, `--stage run` and `running engine/chat.py`.
 
 The local Colab folder `/content/vslm_data` only holds token shards and is rebuilt automatically; it is
-safe to lose and is cleaned by reset.
+safe to lose (menu `5` cleans it).
 
 ---
 
@@ -450,7 +462,7 @@ Both need Python 3.10+ with `torch` and `tokenizers` (`python -m pip install tor
 
 **Option A - `windows app/` (Tauri desktop app for Windows):**
 
-1. Download your `.model` from Google Drive (`My Drive/vslm/`) into any folder.
+1. Download `<name>.model` from Google Drive (`My Drive/vslm/`) into any folder.
 2. Open **VSLM-1** from the Start Menu (or run the installer
    `windows app/src-tauri/target/release/bundle/nsis/VSLM-1_0.1.0_x64-setup.exe`, or
    `windows app/src-tauri/target/release/vslm-app.exe`).
@@ -463,7 +475,7 @@ Full details: [`windows app/README.md`](windows%20app/README.md).
 
 **Option B - `running engine/` (console chat, any OS):**
 
-1. Download your `.model` from Google Drive (`My Drive/vslm/`).
+1. Download `<name>.model` from Google Drive (`My Drive/vslm/`).
 2. Put it in any folder on your computer.
 3. Open the `running engine` folder and double-click **`run_chat.bat`** (Windows) or run
    `./run_chat.sh` / `python chat.py` in a terminal.
@@ -486,7 +498,7 @@ Full details: [`running engine/README.md`](running%20engine/README.md).
 | `running engine/` | Local chat app for `.model` files (`chat.py`, `run_chat.bat`, `run_chat.sh`, README). |
 | `windows app/` | Tauri 2 Windows desktop app: drag/drop a folder, copies the `.model` into the app folder, chats in a window (`ui/`, `src-tauri/`, README). |
 | `colab/cell1_update.py` ... `cell5_export.py` | Source of the 5 Colab cells (single source of truth for README, INSTRUCTIONS and the notebook). |
-| `colab/vslm_colab.py` | The menu and all Colab actions (train, test, export, Drive save, backup, reset). Cell 1 downloads and runs it. |
+| `colab/vslm_colab.py` | The menu and all Colab actions (named runs, train, test, export, delete, clean up). Cell 1 downloads and runs it. |
 | `colab/build_docs.py` | Regenerates the cell blocks in README.md/INSTRUCTIONS.md and `VSLM_Colab.ipynb`; `--check` verifies they are in sync. |
 | `VSLM_Colab.ipynb` | Ready-to-open Colab notebook containing the 5 cells. |
 | `INSTRUCTIONS.md` | Step-by-step walkthrough of the whole Colab workflow. |
@@ -523,14 +535,14 @@ and startup knobs: `--shard_tokens` (default 10M), `--first_shard_tokens` (defau
 |---|---|
 | Notebook link gives 404 | The change is not on `main` yet: use a blank Colab notebook (`https://colab.research.google.com/#create=true`) and paste the cells, or open `VSLM_Colab.ipynb` from the branch on GitHub. |
 | Cell 1 fails in `git clone` (exit code 128) or `Unable to read current working directory` | Replace Cell 1 with the current version from this README and run it again: it resets a deleted working directory to `/content`, replaces any leftover/broken `/content/vslm` folder, and falls back to a zip download if git fails. |
-| Drive prompt / `Could not mount Google Drive` | Drive is only needed for menu `4`/`5`. Allow the pop-up when it appears; if it fails the files stay on the Colab disk. |
+| `Could not mount Google Drive` / `not writable` | Checkpoints are stored on Drive, so it must be mounted: run the menu item again and allow the pop-up (use the Google account that owns the Drive). |
 | Training says `nothing to train` | The checkpoint already reached the step count. Ask for more steps. |
 | Cell 2 seems stuck / no sample yet | Cell 2 streams the trainer's output live. You should see a `=== CHECK ===` block (GPU, disk), then `[prep]` lines (tokenizer + first shard, ~5-10 min), then `step ...` lines (loss, tok/s, TFLOPs, GPU %, VRAM, `next sample` / `next checkpoint` countdowns), a text sample right after step 1, and a `CHECKPOINT` block every `SAVE_EVERY` steps. If nothing new prints for 45 s you get an `[alive] <phase> ...` line with VRAM. The same output is saved to `train.log` next to the checkpoint. High VRAM (about 10 GB on a T4) is normal: the trainer picks a bigger micro-batch when memory allows. |
-| Session died / Colab disconnected | If the runtime is still the same machine, run Cell 1 and menu `1`: it resumes from the last autosave. If the runtime was recycled, the Colab disk is empty: use menu `5` -> `r` to restore a backup you made on Drive, otherwise training starts over. Back up with menu `5` -> `b` from time to time on long runs. |
-| `No checkpoint found` when making a `.model` | Train first (menu `1`). Menu `3` only converts existing checkpoints. |
-| Test says there is nothing to test | There is no `.model` and no checkpoint yet: train first. Otherwise the test works from the checkpoint by itself. |
-| `RESUMING` fails about missing `tok.json` / `val.npy` | Those two files must stay next to the checkpoint in `/content/vslm_state`. If they are lost, reset (menu `6`) and start over. |
-| Colab out of disk | Keep ~10 GB free for the 250M model, or reset (menu `6`) to wipe everything and start clean. |
+| Session died / Colab disconnected | Run Cell 1, choose menu `1` and pick your run in the list: it continues from the last save on Drive (at most `SAVE_EVERY` steps old). |
+| `No training run found on Google Drive yet` | Train first (menu `1`). Tests and `.model` export only use existing runs. |
+| Test: no `.model` yet | It tests straight from the run's checkpoint, nothing to do. |
+| `RESUMING` fails about missing `tok.json` / `val.npy` | Those two files must stay in the run's folder on Drive next to the checkpoint. If they are lost, delete the run (menu `4`) and start a new one. |
+| Drive full / Colab out of disk | Keep ~10 GB free on Drive per 250M run (delete old runs with menu `4`); clean the Colab disk with menu `5`. |
 | Want to test without wasting GPU time | Set `SIZE = "tiny"` and `STEPS = 20` in Cell 2; it runs the whole pipeline (prep, train, resume, SFT, export) in a few minutes. |
 
 ---
